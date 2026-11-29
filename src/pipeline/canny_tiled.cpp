@@ -247,11 +247,8 @@ void canny_tiled(const uint8_t *image, uint8_t *labels, uint8_t *edges, int w, i
                 for (int side = 0; side < 2; ++side) {
                     int y = side ? end-1 : first, other = y + (side ? 1 : -1);
                     if (other < 0 || other >= h) continue;
-                    for (int x = 1; x < w-1; ++x) {
-                        size_t p = size_t(y)*w+x, q = size_t(other)*w+x;
-                        if (labels[p]==1 && !edges[p] && (edges[q-1] || edges[q] || edges[q+1]))
-                            seeds.push_back(p);
-                    }
+                    hysteresis_collect_seams(w, labels + size_t(y)*w, edges + size_t(y)*w,
+                                              edges + size_t(other)*w, size_t(y)*w, seeds);
                 }
                 active |= !seeds.empty();
             }

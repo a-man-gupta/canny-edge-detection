@@ -41,3 +41,8 @@ void hysteresis_mask_kernel(int w,int h,const uint8_t *labels,uint8_t *edges,std
 // Requires zero labels in the first and last column of every row.
 // The final argument is reusable workspace. Its contents are private to the kernel.
 void hysteresis_slab(int w,int h,const uint8_t *labels,uint8_t *edges,std::vector<size_t> &queue);
+
+// Append absolute indices of weak, not-yet-edge pixels on one row that touch an edge
+// in the neighboring row (columns x-1, x, x+1). Row pointers start at column 0.
+void hysteresis_collect_seams(int w, const uint8_t *row_labels, const uint8_t *row_edges,
+                              const uint8_t *other_edges, size_t row_base, std::vector<size_t> &seeds);
