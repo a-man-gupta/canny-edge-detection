@@ -150,10 +150,16 @@ build/canny_tiled.x: src/drivers/driver_tiled.cpp src/pipeline/canny_tiled.cpp s
 	$(CXX) $(GAUSSIAN_FLAGS) -fopenmp $(filter %.cpp %.o,$^) -o $@
 
 .PHONY: check-tiled
-check-tiled: build/canny_tiled.x
+check-tiled: build/canny_tiled.x build/canny_fast.x
 	@set -e; for dims in '5 5' '67 17' '137 131' '385 257'; do \
 	    for image in flat ramp noise; do ./build/canny_tiled.x $$dims 4 128 1 $$image; done; \
 	done
+
+	@set -e; for dims in '5 5' '63 65' '64 67' '65 129' '255 260' '256 130' '321 67' '3840 177'; do \
+	    for image in flat ramp noise; do for mode in row morton staged; do \
+	        env -u CANNY_MASK_SEEDS ./build/canny_fast.x $$dims 4 320 1 $$image $$mode; \
+	        CANNY_MASK_SEEDS=1 ./build/canny_fast.x $$dims 4 320 1 $$image $$mode; \
+	    done; done; done
 
 # Same Sobel body with a taller slab to amortize the NMS halo.
 build/kernel_sobel10.o: src/kernels/sobel/kernel_sobel.cpp src/kernels/sobel/kernel_sobel.hpp Makefile | build
@@ -186,3 +192,20 @@ build/canny_fast.x: src/drivers/driver_tiled.cpp src/pipeline/canny_tiled.cpp sr
 .PHONY: pipeline-asm
 pipeline-asm: build/canny_fast.x
 	python3 scripts/export_pipeline_asm.py
+
+build/gaussian_l1.x: src/drivers/gaussian_l1.cpp src/kernels/gaussian/gaussian_kernel.cpp src/drivers/l1_rows.hpp src/kernels/gaussian/detail/gaussian_support.inc src/kernels/gaussian/detail/gaussian_native_image.hpp src/kernels/gaussian/detail/gaussian_native.hpp | build
+	$(CXX) $(GAUSSIAN_FLAGS) $(filter %.cpp,$^) -o $@
+
+build/hysteresis_l1.x: src/drivers/hysteresis_l1.cpp build/canny_hysteresis.o src/reference/hysteresis.hpp
+	$(CXX) $(DRIVER_FLAGS) $(filter %.cpp %.o,$^) -o $@
+
+CORES ?= 1,8,16
+INPUTS ?= canny-fusion-inputs
+BASE ?= HEAD
+MAX_REGRESSION_PCT ?= 5
+.PHONY: report bench-ab
+report: build/canny_fast.x all build/gaussian_l1.x build/hysteresis_l1.x
+	python3 scripts/bench_report.py --inputs "$(INPUTS)" --cores "$(CORES)" --trials "$(TRIALS)"
+
+bench-ab: build/canny_fast.x
+	python3 scripts/bench_report.py --inputs "$(INPUTS)" --cores "$(CORES)" --trials "$(TRIALS)" --base "$(BASE)" --max-regression-pct "$(MAX_REGRESSION_PCT)"

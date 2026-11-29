@@ -1,0 +1,197 @@
+% Editable Project 4 draft. Compile twice with pdflatex.
+% Handout: IEEE conference format, at most ten double-column pages.
+\documentclass[10pt,conference,letterpaper]{IEEEtran}
+\usepackage{amsmath,booktabs,tikz,url}
+\definecolor{navy}{HTML}{20577A}
+\definecolor{teal}{HTML}{368579}
+\definecolor{graybar}{HTML}{677581}
+\title{Accelerating Canny Edge Detection on CPUs}
+\author{\IEEEauthorblockN{Pranav Kumara, Aman Gupta, and Krish Patel}
+\IEEEauthorblockA{Team 11, 18-645: How to Write Fast Code, Carnegie Mellon University}}
+\begin{document}
+\maketitle
+\begin{abstract}
+Canny edge detection finds thin, connected contours in an image. Its filters repeatedly use neighboring pixels, while its final connectivity search can follow an edge across the frame. We exploit row reuse in the filters, use integer SIMD instructions to process adjacent columns together, and distribute image tiles across OpenMP workers. On a native 4K photograph, the final implementation took 4.093 ms with eight workers, compared with 15.058 ms for separate SIMD passes on the same workers and 300.327 ms for the scalar reference. All timed frames matched the scalar labels and edges. A separate single-core experiment found that tiling reduced retired loads missing L1 from 0.1934 to 0.0581 per pixel.
+\end{abstract}
+
+\section{Introduction}
+
+A sharp brightness change is a candidate edge. Gaussian smoothing reduces noise before Sobel estimates the strength and direction of the local change. Non-maximum suppression (NMS) keeps a candidate when its magnitude is a local maximum along the gradient direction, thinning a broad response to a ridge. Double thresholding marks the remaining candidates as strong or weak. Hysteresis keeps a weak candidate if an eight-neighbor path connects it to a strong one. Our target is to reduce time per image while reproducing the scalar implementation's edge decisions.
+
+\section{Kernel Design and Data Layout}
+\subsection{Gaussian Blur}
+The separable $5\times5$ Gaussian applies a symmetric five-tap filter horizontally and vertically. For one horizontal output the weighted expression is
+\[
+c_0 I_x+c_1(I_{x-1}+I_{x+1})+c_2(I_{x-2}+I_{x+2}).
+\]
+The implementation groups the symmetric samples and uses rounded fixed-point products. Five saved horizontal sums per column supply the vertical filter. Sliding down one row replaces the oldest horizontal result. The final pipeline uses $\sigma=1$ and matches the scalar fixed-point rounding and border rules.
+
+\subsection{Sobel Gradients and Magnitude}
+For Sobel, let $L,C,R$ denote three adjacent input samples on one row. Form $D=R-L$ and $S=L+2C+R$. Subscripts $t,m,b$ indicate top, middle and bottom:
+\begin{align*}
+G_x &= D_t+2D_m+D_b, & G_y &= S_b-S_t,\\
+M &= |G_x|+|G_y|. &&
+\end{align*}
+Two neighboring output rows share two input rows. For example, the bottom row sum $S_b$ used for the first output becomes the top sum two outputs later. A 256-bit register holds sixteen 16-bit columns. Twelve blurred rows cover ten Sobel output rows; the first and last magnitude rows then supply the vertical halo for eight interior NMS output rows. The retained halo avoids recomputing the entire neighborhood at each step.
+
+The code saves $E=D_t+D_m$. For the next input row it forms $E'=D_m+D_b$ and computes $G_x=E+E'$. This gives the middle difference its factor of two. Sliding down makes $E'$ the next $E$. Each horizontal step handles two independent groups of sixteen columns. The code prepares the next input row's difference and weighted sum before finishing the current gradients, absolute values and stores. This exposes independent arithmetic to the CPU within one worker. The integer magnitude fits in a signed word: 8-bit inputs bound each gradient component by 1020 and their absolute sum by 2040.
+
+\subsection{Fused Non-Maximum Suppression and Double Threshold}
+For $a=|G_x|$ and $b=|G_y|$, a high-half integer multiply computes $t=\lfloor27146a/65536\rfloor$. When $b\le t$, NMS compares the left and right magnitudes. When $b>2a+t$, it compares above and below. Between these boundaries, gradients with the same sign select the top-left and bottom-right neighbors; opposite signs select the other diagonal. OpenCV's CPU implementation also uses scaled integer gradient comparisons and rolling magnitude rows in its suppression pass~\cite{opencv}.
+
+Let $m$ be the center magnitude and $u,v$ its ordered neighbors. The tie rule $m>u$ and $m\ge v$ is equivalent to $m>q$, where $q=\max(u,v-1)$. For ordered nonnegative thresholds, the fused loop emits zero if $m\le\max(q,T_{\rm low})$ and otherwise emits $1+[m>T_{\rm high}]$. For instance, $u=48$, $m=v=104$ and thresholds 60 and 120 give $q=103$ and a weak label. If the first neighbor is also 104, the center is suppressed. The comparison order matters on flat-topped ridges.
+
+Each row group covers 64 contiguous columns. Two 16-lane word vectors pack into one 32-byte label store. The image pipeline calls NMS on two rows at a time; the isolated benchmark batches ten. Computing direction from the center gradients and applying thresholds immediately eliminates full-frame direction and suppressed-magnitude buffers. Hysteresis reads the resulting byte labels to follow paths across tiles.
+
+\subsection{Hysteresis Edge Tracking}
+The tracker takes the byte labels from the classifier. Strong pixels (label 2) seed the search. A weak pixel (label 1) survives if a path through eight-connected weak pixels reaches a seed. The packed kernel represents weak and reached pixels as bit masks. Shifts expose neighboring bits within a row, and adjacent rows supply vertical and diagonal neighbors. Each sweep adds newly reached pixels; a queue handles long paths when the bounded sweeps do not finish. The output is a byte edge map: 255 for reached pixels and zero elsewhere. Section~\ref{sec:tiling} describes how the same rule is enforced across worker boundaries.
+
+\section{Tiling and OpenMP Parallelization}\label{sec:tiling}
+\subsection{Tile dimensions and memory layout}
+\begin{figure}[!ht]
+\centering
+\begin{tikzpicture}[every node/.style={align=center,font=\footnotesize},x=1cm,y=.82cm]
+\foreach \y/\txt in {4/{5 horizontally filtered rows in the ring},3/{12 blurred input rows widened for Sobel},2/{10 rows in each plane: $M$, $G_x$, $G_y$},1/{8 interior label rows, emitted in pairs},0/{Full-frame byte labels for hysteresis}}{
+\node[draw=navy,fill=navy!5,rounded corners,minimum width=6cm,minimum height=.47cm] at (0,\y){\txt};}
+\foreach \y in {4,3,2,1}{\draw[->] (0,\y-.3)--(0,\y-.67);}
+\end{tikzpicture}
+\caption{Data lifetime at one horizontal position. The Gaussian ring advances on demand. Sobel consumes a row of context on each side, and NMS consumes another. Advancing eight label rows leaves four overlapping blurred rows.}
+\end{figure}
+
+The worker allocates cache-line-aligned Sobel scratch. A row has a pitch of 480 words, or 960 bytes (15 cache lines). Three contiguous planes hold magnitude, horizontal gradient and vertical gradient with the same pitch. NMS reads neighbors only from the magnitude plane; both gradients are needed only at the center. Columns stay contiguous even for loads displaced by one pixel. In one paired measurement, reducing the pitch to 448 words kept row starts aligned but reduced Sobel throughput from 40.47 to 39.54 integer lane-ops/cycle. We retained 480; this single comparison does not establish an optimal pitch.
+
+\subsection{OpenMP Tile Ownership}
+The filter stages have bounded neighborhoods. OpenMP statically assigns disjoint output rectangles to workers; adjoining rectangles can read overlapping input halos. Each worker writes its own output region and keeps the filter scratch private. The final run used 256-column strips. The earlier fusion comparison used ownership tiles up to $64\times320$, distinct from the $10\times16$ Sobel register tile. Row-major storage makes each SIMD load span adjacent columns. Tile scratch can extend into L2; the separate L1 tests below measure the component kernels under different conditions.
+
+Interior filter rectangles run the same stencil sequence, so a static assignment needs no shared work queue. A 256-column strip contains four complete 64-column NMS blocks. The 64-row band advances eight label rows at a time and reuses scratch across eight advances. These dimensions describe the measured configuration; the 256- and 320-column experiments were run separately.
+
+\subsection{Connecting Edges Across Slabs}
+Horizontal slabs give each worker contiguous rows and restrict inter-worker contacts to adjacent row boundaries. Equal heights balance the initial scan; the number of connected weak pixels can still differ by slab. For tracking, worker $i$ of $P$ owns rows $[\lfloor ih/P\rfloor,\lfloor(i+1)h/P\rfloor)$ of an image of height $h$. A barrier after local tracking makes both edge rows at every seam stable. Each worker reads the three adjacent pixels across each seam and collects still-weak connected candidates in a private queue. A critical section appends each private list to the common frontier. After the parallel region, one traversal marks each newly reached pixel before appending it and stops when it has consumed the growing frontier. Thus an edge may cross several slabs while each concurrent phase has a single writer for each output pixel.
+
+\section{Experimental Results}
+\subsection{Frame latency at 1080p and 4K}
+We rebuilt the 256-column tiled executable with GCC 8.5 on ECE024 and ran both photographs with the same thresholds (60 and 120). We pinned one thread per physical core on one socket, used close binding and disabled dynamic teams. Each invocation warmed up once, took the median of three scalar runs and timed nine optimized frames. Allocation and tracking are inside the frame timer; file I/O is outside. The eight-worker medians were 1.023 ms at 1080p and 4.081 ms at 4K, with respective trial ranges of 1.002--1.081 and 4.034--4.474 ms. Every timed run matched both scalar labels and edges.
+
+\begin{figure}[!ht]
+\centering
+\begin{tikzpicture}[x=.020cm,y=.50cm,font=\scriptsize]
+\foreach \y/\w/\v/\col in {4/60.545/60.55/graybar,3/1.023/1.02/teal,1/286.378/286.38/graybar,0/4.081/4.08/teal}{
+\fill[\col] (0,\y-.30) rectangle (\w,\y+.30);
+\node[anchor=west] at (\w,\y){\v};}
+\node[anchor=east] at (0,3.5){1080p};
+\node[anchor=east] at (0,.5){4K};
+\draw (0,-.7)--(300,-.7);
+\foreach \v in {0,100,200,300}{\draw (\v,-.7)--(\v,-.85) node[below]{\v};}
+\end{tikzpicture}
+
+{\scriptsize \textcolor{graybar}{\rule{8pt}{7pt}} Scalar \quad
+\textcolor{teal}{\rule{8pt}{7pt}} Tiled, eight workers}
+\caption{Complete pipeline latency in milliseconds per image, lower is faster. The linear axis starts at zero. Both resolutions use the final 256-column build. Scalar and eight-worker medians are paired within each invocation.}
+\label{fig:sizes}
+\end{figure}
+
+\begin{figure}[!ht]
+\centering
+\begin{tikzpicture}[x=1.6cm,y=.115cm,font=\scriptsize]
+\foreach \y in {0,5,10,15,20}{\draw[gray!25] (0,\y)--(3,\y);\node[left] at (0,\y){\y};}
+\draw[navy,thick] (0,21.409)--(1,11.408)--(2,6.879)--(3,4.081);
+\foreach \x/\y in {0/21.409,1/11.408,2/6.879,3/4.081}{\fill[navy] (\x,\y) circle(1.7pt);}
+\draw[teal,thick,dashed] (0,8.074)--(1,3.026)--(2,2.021)--(3,1.023);
+\foreach \x/\y in {0/8.074,1/3.026,2/2.021,3/1.023}{\draw[teal,fill=white] (\x,\y) circle(1.7pt);}
+\foreach \x/\n in {0/1,1/2,2/4,3/8}{\node[below] at (\x,0){\n};}
+\node[rotate=90] at (-.65,11){ms/frame};
+\node[below] at (1.5,-2.8){Pinned workers};
+\node[right,navy] at (3,4.8){4K};
+\node[right,teal] at (3,0.8){1080p};
+\end{tikzpicture}
+\caption{Strong scaling of the final build. At 4K, moving from one worker (21.409 ms) to eight (4.081 ms) gives $5.25\times$ speedup, or 66\% parallel efficiency. The two resolutions use different photos.}
+\end{figure}
+
+The 1080p median fell from 8.074 ms with one worker to 3.026 ms with two ($2.67\times$). Individual trials ranged from 5.666 to 11.060 ms and from 2.812 to 3.191 ms, respectively. The unusually variable one-worker timing makes a general claim of superlinear scaling premature.
+
+\subsection{Final configuration and cost of intermediate images}
+The final 256-column test alternated three batches per build on eight pinned workers. Each batch had a warmup and seven timed frames. In this separate paired experiment, the median of batch medians was 15.058 ms for separate SIMD passes and 4.093 ms for the final pipeline ($3.68\times$); the paired scalar baseline took 300.327 ms ($73.4\times$). Two saved 4K edge images matched byte for byte. Figure~\ref{fig:fusion} uses the earlier 320-column sweep to show the contribution of the intermediate layout.
+\begin{figure}[!ht]
+\centering
+\begin{tikzpicture}[x=.33cm,y=.52cm,font=\scriptsize]
+\foreach \y/\name/\f/\total/\v in {2/Separate/12.630/14.974/14.97,1/Partial/7.156/9.521/9.52,0/Tiled/2.465/4.566/4.57}{
+\node[anchor=east] at (0,\y){\name};
+\fill[navy] (0,\y-.27) rectangle (\f,\y+.27);
+\fill[teal] (\f,\y-.27) rectangle (\total,\y+.27);
+\node[anchor=west] at (\total,\y){\v};}
+\draw (0,-.65)--(16,-.65);
+\foreach \v in {0,4,8,12,16}{\draw (\v,-.65)--(\v,-.8) node[below]{\v};}
+\end{tikzpicture}
+
+{\scriptsize \textcolor{navy}{\rule{8pt}{7pt}} Filtering \quad
+\textcolor{teal}{\rule{8pt}{7pt}} Tracking}
+\caption{Native 4K latency at eight workers. Separate passes write full intermediate images. Partial fusion keeps gradients local; the tiled version also keeps blurred rows local. Labels give median milliseconds per frame. Edge and label outputs matched the scalar reference in every mode.}
+\label{fig:fusion}
+\end{figure}
+Moving from separate stages to full filter fusion saved 10.41 ms (Fig.~\ref{fig:fusion}). Filtering accounted for 10.17 ms of the saving. Tracking fell only from 2.34 to 2.10 ms. The $3.28\times$ same-worker speedup measures the combined effects of changing intermediate storage, packing and scheduling. The timing alone cannot assign each millisecond to a particular cache level.
+
+\subsection{Measured effect of the memory layout}
+\begin{figure}[!ht]
+\centering
+\begin{tikzpicture}[x=26cm,y=.54cm,font=\scriptsize]
+\foreach \y/\name/\one/\two in {4/Separate/.1934/.0252,2/Partial/.1515/.0205,0/Tiled/.0581/.0175}{
+\node[anchor=east] at (0,\y){\name};
+\fill[navy] (0,\y+.04) rectangle (\one,\y+.43);
+\fill[teal] (0,\y-.43) rectangle (\two,\y-.04);
+\node[anchor=west] at (\one,\y+.235){\one};
+\node[anchor=west] at (\two,\y-.235){\two};}
+\draw (0,-.8)--(.20,-.8);
+\foreach \x in {0,.05,.10,.15,.20}{\draw (\x,-.8)--(\x,-.95) node[below]{\x};}
+\end{tikzpicture}
+
+{\scriptsize \textcolor{navy}{\rule{8pt}{7pt}} L1 misses \quad \textcolor{teal}{\rule{8pt}{7pt}} L2 misses}
+\caption{Retired loads missing each cache level per pixel. Each event was measured over 32 warmed 4K calls on CPU 1. The levels are shown independently.}
+\label{fig:cache}
+\end{figure}
+Tiling increased retired instructions per pixel from 9.39 to 10.66 while reducing core cycles per pixel from 13.70 to 8.45. Figure~\ref{fig:cache} shows 70\% fewer retired loads missing L1. These events support a locality benefit despite the extra tile preparation. They exclude stores and cannot establish total memory bandwidth.
+
+\subsection{SIMD throughput on L1-resident inputs}
+\begin{table}[!ht]
+\caption{Warmed $10\times256$ L1 tests on ECE024. Rates in integer operations per core cycle; percentages use each row's own work definition.}
+\label{tab:peak}\centering\small
+\begin{tabular}{@{}lrrrr@{}}\toprule
+Kernel & Meas. & Peak & Achieved & FP/pixel\\\midrule
+Gaussian, standalone & 38.97 & 47.56 & 81.9\% & 0\\
+Sobel & 40.39 & 48.00 & 84.1\% & 0\\
+NMS + threshold & 33.98 & 41.38 & 82.1\% & 0\\
+Hysteresis, sparse & 10.20 & 17.35 & 58.8\% & 0\\
+Hysteresis, dense & 53.37 & 85.16 & 62.7\% & 0\\\bottomrule
+\end{tabular}
+\end{table}
+Our kernel drivers warm the inputs, pin execution to a core and measure core cycles. Gaussian counts 14 reference operations per pixel. The ten-row standalone AVX-512 trace has 1,507 modeled vector dispatches across ports 0 and 5. Its peak is $35{,}840/(1{,}507/2)=47.56$. Sobel and NMS count arithmetic lane operations. Hysteresis counts one initial strong-label test per pixel, then neighbor tests in the scalar traversal, including a visited test for weak neighbors. Sparse and dense tiles give 2,941 and 26,867 predicates. Their traced vector workloads require 339 and 631 dispatches across ports 0 and 5. Dividing by two ports gives 169.5 and 315.5 ideal cycles respectively. The fused image pipeline uses separate AVX2 Gaussian row primitives. These ceilings assume sufficient ready operands and omit scalar control and memory stalls.
+
+\textit{Sobel and NMS port bounds.}
+The selected Sobel loop contains 110 packed adds, 68 subtracts and 40 absolute values per 320 outputs. At 16 lanes with three eligible arithmetic ports, its ideal is $(218\cdot16)/(218/3)=48$ lane-ops/cycle. For 64 NMS outputs, the driver counts 100 arithmetic vector instructions as 1,600 lane operations. Blends, packing and permutation bring modeled dispatch demand to 116, giving $1600/(116/3)=41.38$. The L1 fixtures touch 22,272 bytes for Sobel and 20,032 for fused NMS, within the 32 KiB L1D on the Xeon Silver 4208.
+
+\textit{Register pressure and independent work.}
+Manually expanding all ten Sobel rows reduced throughput from 40.47 to 39.40 lane-ops/cycle and introduced two vector stack references. Expanding all ten NMS rows reduced throughput from 33.80 to 18.22, with outlined helpers and additional stack accesses. Expanding only the four neighboring NMS groups gave 33.88 versus 33.77 in paired trials. We retained the compact row schedules.
+
+An AVX2 Gaussian group sweep tested how many independent products helped in practice. Four AVX2 groups expose twelve potential products, enough in principle to cover a five-cycle multiply latency at two starts per cycle. Two, four and eight groups measured 1.553, 1.405 and 1.558 cycles/pixel respectively in the earlier whole-filter experiment. The eight-group assembly showed spills. At four groups, constructing neighbors with shuffles raised the time to 1.538 cycles/pixel. This supports the shifted-load design for that implementation.
+
+\subsection{FLOP accounting and correctness}
+Each optimized kernel in Table~\ref{tab:peak} uses zero floating-point operations per pixel (0 pixel GFLOP/s). Direction selection, double threshold alone and their fused implementation all use integer comparisons and masks. The frame run recorded zero packed FP arithmetic, zero scalar FP32 arithmetic and eleven scalar FP64 instructions per frame in the timing wrapper. Coefficient preparation is outside this boundary. The historical direct FP32 Gaussian on 1080p counted 25 multiplies and 25 adds per pixel and took 250.383 ms, or 0.414 tap GFLOP/s. Our scalar speedup baseline uses the same fixed-point contract as the optimized code.
+
+Gaussian passed 510 guarded cases including borders and strip tails. Sobel was checked on gradients and magnitude separately; NMS passed 400 fills covering ties, signs and thresholds. Comparing labels before tracking, then edges after cross-slab propagation, tests both the classifier and connectivity.
+
+\section{Conclusions and Future Work}
+Keeping blurred rows and Sobel outputs local, then emitting labels directly from NMS, reduced native 4K latency from 15.058 to 4.093 ms at the same eight-worker count. Filtering still took 2.630 ms of the final frame; the remaining 1.463 ms went to tracking and seam reconciliation. These two costs motivate different follow-up experiments.
+
+\textbf{Test whether cross-slab tracking now limits scaling.}
+Instrument local traversal and seam reconciliation separately. Sweep the slab height on sparse, textured and long-contour images. Record seam candidates, reached pixels and median frame time; check every configuration against the scalar edge map. A faster local scan only helps the final design if it also reduces total tracking or frame time.
+
+\textbf{Test whether the faster Gaussian transfers to fusion.}
+The standalone ten-row AVX-512 kernel reached 81.9\% of its modeled ceiling. Feeding its results into Sobel could require extra buffering or packing. Compare it with the AVX2 row producer under the same tile ownership, workers and rounding contract. Alternate versions on the same frames and measure both filter time and full latency. This would establish whether the standalone throughput gain survives the handoff.
+
+% Source records: benchmarks/final/fusion/results.csv (private ECE024 archive);
+% benchmarks/final/matched/README.md; docs/final/WALKTHROUGH.md;
+% docs/final/gaussian-hysteresis-l1-review.md. Frame timings are from the
+% matched fusion experiment, not a new run on the latest working tree.
+\begin{thebibliography}{1}
+\bibitem{opencv} OpenCV, CPU Canny implementation, release 4.10.0, \texttt{modules/imgproc/src/canny.cpp}. \url{https://github.com/opencv/opencv/blob/4.10.0/modules/imgproc/src/canny.cpp}
+\end{thebibliography}
+\end{document}

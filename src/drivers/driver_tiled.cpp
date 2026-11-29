@@ -7,6 +7,7 @@
 #include <fstream>
 #include <cstdio>
 #include <random>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -46,7 +47,7 @@ int main(int argc,char **argv) {
     int strip=std::atoi(argv[4]),trials=std::atoi(argv[5]);
     if (w<5 || h<5 || threads<1 || trials<1) return 2;
     omp_set_dynamic(0); omp_set_num_threads(threads);
-    Bytes src(size_t(w)*h), expected(src.size()), labels(src.size()), edges(src.size()), truth(src.size());
+    Bytes src(size_t(w)*h), expected(src.size()), truth(src.size());
     std::mt19937 rng(18645);
     bool noise=std::strcmp(argv[6],"noise")==0, flat=std::strcmp(argv[6],"flat")==0;
     if (noise || flat || std::strcmp(argv[6],"ramp")==0) {
@@ -73,15 +74,24 @@ int main(int argc,char **argv) {
     }
     std::sort(scalar.begin(),scalar.end());
     double ref=scalar[scalar.size()/2];
+    // Untouched pages are placed by the OpenMP worker that owns the rows.
+    std::unique_ptr<uint8_t[]> input(new uint8_t[src.size()]), labels(new uint8_t[src.size()]), edges(new uint8_t[src.size()]);
+#pragma omp parallel for schedule(static)
+    for (int y=0; y<h; ++y) {
+        size_t offset=size_t(y)*w;
+        std::memcpy(input.get()+offset,src.data()+offset,w);
+        std::memset(labels.get()+offset,0,w);
+        std::memset(edges.get()+offset,0,w);
+    }
     struct Sample { double total,filter,track; };
     std::vector<Sample> samples;
     for (int i=-1;i<trials;++i) {
         double f,t;
-        canny_tiled(src.data(),labels.data(),edges.data(),w,h,q,60,120,strip,f,t,mode,std::getenv("CANNY_MASK_SEEDS")!=nullptr);
-        if (labels!=expected || edges!=truth) {
-            auto &obs=labels!=expected ? labels : edges;
-            auto &exp=labels!=expected ? expected : truth;
-            size_t p=std::mismatch(obs.begin(),obs.end(),exp.begin()).first-obs.begin();
+        canny_tiled(input.get(),labels.get(),edges.get(),w,h,q,60,120,strip,f,t,mode,std::getenv("CANNY_MASK_SEEDS")!=nullptr);
+        if (!std::equal(expected.begin(),expected.end(),labels.get()) || !std::equal(truth.begin(),truth.end(),edges.get())) {
+            auto &obs=!std::equal(expected.begin(),expected.end(),labels.get()) ? labels : edges;
+            auto &exp=!std::equal(expected.begin(),expected.end(),labels.get()) ? expected : truth;
+            size_t p=std::mismatch(exp.begin(),exp.end(),obs.get()).first-exp.begin();
             std::fprintf(stderr,"FAIL %s (%zu,%zu) got %u expected %u\n",&obs==&labels?"labels":"edges",p%w,p/w,obs[p],exp[p]);return 1;
         }
         if(i>=0) samples.push_back({f+t,f,t});
@@ -104,15 +114,15 @@ int main(int argc,char **argv) {
         if(!command("enable")) return 2;
         for(int i=0;i<32;++i) {
             double f,t;
-            canny_tiled(src.data(),labels.data(),edges.data(),w,h,q,60,120,strip,f,t,mode,
+            canny_tiled(input.get(),labels.get(),edges.get(),w,h,q,60,120,strip,f,t,mode,
                         std::getenv("CANNY_MASK_SEEDS")!=nullptr);
         }
         if(!command("disable")) { std::fprintf(stderr,"perf disable acknowledgement failed\n"); return 2; }
-        if(labels!=expected || edges!=truth) { std::fprintf(stderr,"profile output mismatch\n"); return 1; }
+        if(!std::equal(expected.begin(),expected.end(),labels.get()) || !std::equal(truth.begin(),truth.end(),edges.get())) { std::fprintf(stderr,"profile output mismatch\n"); return 1; }
     }
     if(argc==9) {
         std::ofstream out(argv[8],std::ios::binary);
-        if (!out.write(reinterpret_cast<const char*>(edges.data()),edges.size())) return 1;
+        if (!out.write(reinterpret_cast<const char*>(edges.get()),src.size())) return 1;
     }
     for(auto s:samples) std::printf("trial %.6f %.6f %.6f\n",s.total,s.filter,s.track);
     auto m=samples[samples.size()/2];

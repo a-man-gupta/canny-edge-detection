@@ -7,7 +7,7 @@
 // Hysteresis: labels (0 rejected, 1 weak, 2 strong) -> edges (0 or 255).
 //
 //   Input   uint8 labels, w x h, row stride w. The tiled pipeline gives each worker a horizontal
-//           slab of rows (hysteresis_slab), then joins paths that cross slab seams serially.
+//           slab of rows (hysteresis_slab), then joins paths that cross slab seams in parallel.
 //   Vector  4 rows x 32 columns per iteration (AVX2 + AVX-512VL vpternlogd on ymm): write 255
 //   pass    for strong pixels and find seeds, weak pixels with a strong 8-neighbour.
 //   Queue   grows from the seeds through 8-connected weak pixels. Data dependent: no fixed peak.
@@ -39,4 +39,5 @@ extern "C" long hysteresis_rows1_repeat(const uint8_t *labels, uint8_t *edges, l
 void hysteresis_mask_kernel(int w,int h,const uint8_t *labels,uint8_t *edges,std::vector<size_t> &queue);
 
 // Requires zero labels in the first and last column of every row.
+// The final argument is reusable workspace. Its contents are private to the kernel.
 void hysteresis_slab(int w,int h,const uint8_t *labels,uint8_t *edges,std::vector<size_t> &queue);

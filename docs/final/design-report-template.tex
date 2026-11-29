@@ -1,0 +1,129 @@
+\documentclass[11pt]{article}
+\usepackage[margin=0.88in]{geometry}
+\usepackage{amsmath,booktabs,xcolor,tikz}
+\usetikzlibrary{positioning}
+\definecolor{ink}{HTML}{194668}
+\definecolor{warm}{HTML}{D38843}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\raggedbottom
+% Replace the author line. Comments mark useful places to add your own text.
+\title{From five Canny stages to a tiled integer pipeline}
+\author{Team members \quad $\vert$ \quad 18-645}
+\date{}
+\begin{document}
+\maketitle
+\begin{abstract}
+On a native $3840\times2160$ photograph, our eight-worker implementation went from 14.97 ms with five separate SIMD stages to 4.57 ms with tiled filter fusion. Holding the image and worker count fixed gives a $3.28\times$ speedup with identical output edges. We explain which intermediate images could be replaced by row buffers, where connectivity required communication, and how closely each arithmetic kernel approached its modeled throughput.
+\end{abstract}
+
+\section{Algorithm and correctness contract}
+The input is an 8-bit grayscale image. Gaussian first smooths noise. Sobel computes signed gradients. Non-maximum suppression (NMS) thins candidate edges along the gradient direction. Double threshold labels each survivor as weak or strong. Hysteresis retains weak pixels reachable from a strong one by an eight-neighbor path.
+
+For Gaussian, the symmetric five-tap weights give the horizontal sum
+\[
+ h(x)=c_0 I_x+c_1(I_{x-1}+I_{x+1})+c_2(I_{x-2}+I_{x+2}).
+\]
+Apply the same weights vertically. The final pipeline uses $\sigma=1$ and rounded fixed-point products. For Sobel, form $D=R-L$ and $S=L+2C+R$ across each input row. With top, middle and bottom rows indexed by $t,m,b$,
+\[
+ G_x=D_t+2D_m+D_b,\qquad G_y=S_b-S_t,\qquad M=|G_x|+|G_y|.
+\]
+NMS uses the gradient direction to select two opposing neighbors. For a surviving pixel the output label is $[M>T_{\rm low}]+[M>T_{\rm high}]$. A suppressed pixel gets zero.
+% Insert your exact tie rule and one diagonal example from the checked scalar reference.
+
+\section{Which data must survive between stages?}
+\begin{center}
+\begin{tabular}{@{}p{0.22\linewidth}p{0.68\linewidth}@{}}
+\toprule
+Handoff & What the consumer needs \\
+\midrule
+Gaussian to Sobel & Five horizontal Gaussian sums in a row ring supply the vertical pass. Twelve blurred rows cover ten Sobel output rows.\\
+Sobel to NMS & Sixteen AVX2 word lanes cover sixteen columns. Ten rows of gradients and magnitude supply eight interior label rows and two neighbor rows.\\
+NMS to threshold & The suppression decision and the two threshold comparisons share a loop. Store one label per pixel.\\
+Labels to hysteresis & A weak path can cross a worker boundary. Track local connectivity and reconcile paths across slab seams.\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\newpage
+\section{Why did fusion improve full-frame latency?}
+Figure~\ref{fig:fusion} holds parallelism fixed. From separate stages to tiled filtering, filter time fell by 10.17 ms while tracking time fell by 0.24 ms. Filtering accounts for nearly all the 10.41 ms saved. Tracking then consumes about $2.10/4.57=46\%$ of the remaining time.
+% Explain the intermediate buffers eliminated at each transition. Use cache counters
+% from the same run before attributing a measured speedup to fewer cache misses.
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[x=.48cm,y=.78cm,font=\small]
+\foreach \y/\name/\f/\total/\lab in
+ {2/Separate stages/12.630/14.974/14.97,1/Partial fusion/7.156/9.521/9.52,0/Tiled fusion/2.465/4.566/4.57}{
+ \node[anchor=east] at (0,\y){\name};
+ \fill[ink] (0,\y-.23) rectangle (\f,\y+.23);
+ \fill[warm] (\f,\y-.23) rectangle (\total,\y+.23);
+ \node[anchor=west] at (\total,\y){\lab};}
+\draw (0,-.55)--(16,-.55);
+\foreach \x in {0,4,8,12,16}{\draw (\x,-.55)--(\x,-.65) node[below]{\x};}
+\node at (8,-1.55){Milliseconds per frame};
+\end{tikzpicture}
+
+{\color{ink}\rule{9pt}{9pt}} Filtering \qquad
+{\color{warm}\rule{9pt}{9pt}} Tracking
+\caption{Native 4K Apollo photograph, eight OpenMP workers on ECE024, 33 trials per mode. Labels give median total latency. File I/O excluded.}\label{fig:fusion}
+\end{figure}
+
+\section{Where does parallelism help?}
+\begin{center}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Native 4K latency (ms) & 1 worker & 8 workers & Speedup \\
+\midrule
+Separate SIMD stages & 37.68 & 14.97 & $2.52\times$\\
+Partial fusion & 28.06 & 9.52 & $2.95\times$\\
+Tiled filter fusion & 23.29 & 4.57 & $5.10\times$\\
+\bottomrule
+\end{tabular}
+\end{center}
+The matched scalar baseline was 260.47 ms for the eight-worker tiled series, giving $57.0\times$ end-to-end speedup. This includes SIMD, fusion and threading. The $3.28\times$ comparison in Figure~\ref{fig:fusion} isolates the change of pipeline organization at eight workers.
+% Describe worker ownership, halo reuse, and seam handling here. Give the schedule
+% used by the timed configuration. Do not infer a 4-to-16-thread curve from two points.
+
+\newpage
+\section{Did independent SIMD groups hide latency?}
+For the AVX2 Gaussian experiment, two rounded multiplies can start per cycle and each result takes five cycles. Sustaining that rate requires about ten independent, ready products. Four groups expose twelve candidate products across three weights. Whether they are ready depends on the preceding loads and pair sums. We varied the group count to test this design choice.
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[x=1.55cm,y=1.45cm,font=\small]
+\draw (0,0)--(4,0); \draw (0,0)--(0,1.8);
+\foreach \v in {0,0.5,1,1.5}{\draw (-.04,\v)--(0,\v) node[left]{\v};}
+\foreach \x/\g/\v in {1/2/1.553,2/4/1.405,3/8/1.558}{
+ \fill[ink] (\x-.23,0) rectangle (\x+.23,\v);
+ \node[above] at (\x,\v){\v}; \node[below] at (\x,0){\g};}
+\node at (2,-.45){Independent groups};
+\node[rotate=90] at (-.75,.9){Cycles/pixel};
+\end{tikzpicture}
+\caption{Earlier whole-Gaussian AVX2 group sweep. Four groups gave the lowest latency per pixel. The eight-group assembly showed register spills. At four groups, constructing neighbors with shuffles took 1.538 cycles/pixel versus 1.405 with shifted loads.}
+\end{figure}
+
+\section{How close did the L1 kernels get to peak?}
+For each row below, divide the counted integer work by the ideal cycles required by the busiest eligible execution ports. Use the same work definition for the timed rate. Percentages compare each kernel with its own ceiling.
+\begin{center}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+ECE024, $10\times256$ & Measured & Ceiling & Achieved\\
+ & \multicolumn{2}{c}{integer ops/core cycle} & \\
+\midrule
+Gaussian, standalone AVX-512 & 38.97 & 47.56 & 81.9\%\\
+Sobel & 40.39 & 48.00 & 84.1\%\\
+Fused NMS and threshold & 33.98 & 41.38 & 82.1\%\\
+Hysteresis, sparse labels & 10.20 & 17.35 & 58.8\%\\
+Hysteresis, dense labels & 53.37 & 85.16 & 62.7\%\\
+\bottomrule
+\end{tabular}
+\end{center}
+Gaussian counts $256\cdot10\cdot14=35{,}840$ reference ops. Its ten-row standalone trace requires 1,507 modeled dispatches across ports 0 and 5, giving $35{,}840/(1{,}507/2)=47.56$. Sobel and NMS count arithmetic lane operations. Hysteresis counts scalar-reference predicates and follows an input-dependent path. The integer pixel kernels perform zero floating-point arithmetic operations per pixel.
+
+\section{Conclusion and limits}
+Fusion saved the most time in filtering. Hysteresis remains sensitive to image connectivity. Report full-frame times alongside L1 measurements because the standalone Gaussian specialization and fused row path execute different instructions.
+% Add one second-image result and discuss what changes with edge density.
+% Data: benchmarks/final/fusion/results.csv; docs/final/WALKTHROUGH.md;
+% benchmarks/final/matched/README.md; docs/final/gaussian-hysteresis-l1-review.md.
+% Fusion CSV and raw experiments are in the private ECE024 benchmark archive.
+\end{document}

@@ -287,9 +287,9 @@ track256(int h, const uint8_t *labels, uint8_t *out,
   _mm256_storeu_si256((__m256i *)(reached - 4), _mm256_setzero_si256());
   _mm256_storeu_si256((__m256i *)(reached + count), _mm256_setzero_si256());
   pack_labels(count,labels,reached,weak);
-  if (!(h == 8 ? sweep_pair<8>(8, reached, weak) : h % 2 == 0 ? sweep_pair(h, reached, weak) : sweep256(h, 4, reached, weak)))
-    return false;
+  bool settled = h == 8 ? sweep_pair<8>(8, reached, weak) : h % 2 == 0 ? sweep_pair(h, reached, weak) : sweep256(h, 4, reached, weak);
   store_edges(count,reached,out);
+  if (!settled) finish_frontier(256,h,labels,out,reached,weak,4);
   scratch.clear();
   return true;
 }

@@ -2,6 +2,11 @@
 
 The optimized Canny pipeline reads an 8-bit grayscale image and returns an edge map. OpenMP workers run Gaussian blur, Sobel, non-maximum suppression (NMS) and double thresholding on local tiles. Hysteresis connects edges across the resulting labels.
 
+On ECE024 run `make report CORES=1,8,16 TRIALS=7` for native 1080p and 4K latency,
+scalar speedup, and single-core L1 integer throughput beside each kernel’s modeled peak.
+See [driver options](src/drivers/README.md) for per-stage timing and revision comparisons.
+
+
 [Final 10-page report](docs/final/Canny-final.pdf) · [Plain-language walkthrough and reproduction commands](docs/final/WALKTHROUGH.md)
 
 ## Build and run
@@ -32,7 +37,7 @@ For your own image set FUSION_IMAGE, FUSION_WIDTH and FUSION_HEIGHT. Use headerl
 
 ## Hardware and peak throughput
 
-ECE024 has two Xeon Silver 4208 sockets with eight physical cores each. Each core has 32 KiB of L1 data cache and 1 MiB of L2. A 256-bit YMM vector holds sixteen int16 values or 32 bytes. The arithmetic model has **three vector execution ports** (0, 1, 5). Each accepts one eligible micro-op per cycle. Instruction eligibility matters: three ports do not imply three multiplies or three shuffles per cycle. Two load ports and one store-data port provide separate bandwidth. Hysteresis also uses AVX-512VL logic on YMM registers.
+ECE024 has two Xeon Silver 4208 sockets with eight physical cores each. Each core has 32 KiB of L1 data cache and 1 MiB of L2. A 256-bit YMM vector holds sixteen int16 values or 32 bytes. The arithmetic model has **three vector execution ports** (0, 1, 5). Each accepts one eligible micro-op per cycle. Instruction eligibility matters: three ports do not imply three multiplies or three shuffles per cycle. Two load ports and one store-data port provide separate bandwidth. Hysteresis also uses 512-bit ZMM instructions for label packing and even-height 256-column slabs, and 256-bit YMM logic for the odd-height specialization.
 
 For each standalone loop, count its work, assign instructions to eligible ports, and take the largest resource demand in cycles. Divide work by that cycle bound for modeled throughput. Divide the same work by measured core cycles for achieved throughput. The individual READMEs identify the benchmark variant and units.
 

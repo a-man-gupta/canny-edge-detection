@@ -30,3 +30,6 @@ void nms_labels(const int16_t *top, std::ptrdiff_t ms, const int16_t *gx, const 
 // Same as nms_labels, ten output rows (twelve magnitude rows). Used by the NMS driver.
 void nms_labels_ten_rows(const int16_t *top, std::ptrdiff_t ms, const int16_t *gx, const int16_t *gy,
                 std::ptrdiff_t gs, uint8_t *out, std::ptrdiff_t os, int width, int low, int high);
+
+void nms_labels_eight_rows(const int16_t *top, std::ptrdiff_t ms, const int16_t *gx, const int16_t *gy,
+                std::ptrdiff_t gs, uint8_t *out, std::ptrdiff_t os, int width, int low, int high);

@@ -18,7 +18,7 @@
 //                                         NMS + threshold, one call per strip: uint8 labels
 //                                                                       │ 8 rows
 //                                                                       ▼
-//                                                         copied into the label image
+//                                                         written directly for complete blocks
 //
 //    Sobel needs one blurred row above and below its 10 rows, NMS one magnitude row above and
 //    below its 8: that is 12 -> 10 -> 8. Consecutive passes share 4 blurred rows, so each pass
@@ -26,11 +26,11 @@
 //    one buffer and Sobel starts 8 rows lower each pass, so no rows are copied between passes.
 //
 //    Columns, for strip = 320: NMS works on 320 (a multiple of 64), Sobel on 352 (322 rounded up
-//    to 32), its input has 354 (one extra column each side), and Gaussian filters up to 358
-//    image columns (two more each side, for its own 5-tap window).
+//    to 32), its input has 354 (one extra column each side), and Gaussian filters 358 image columns including its halo,
+//    rounded to 368 where the remaining input row allows.
 //
 // 3. Hysteresis. After every tile has written labels, each worker tracks edges in its own
-//    horizontal slab, then one thread finishes the paths that cross slab seams.
+//    horizontal slab, then workers iteratively finish the paths that cross slab seams.
 // =====================================================================================
 
 // row: tiles in row-major order (production). morton: tiles in Z order.
@@ -45,4 +45,4 @@ void canny_tiled(const uint8_t *image, uint8_t *labels, uint8_t *edges, int w, i
 
 // Filters a slab padded with four real image rows at each internal MPI boundary.
 void canny_slab_labels(const uint8_t *input, uint8_t *labels, int w, int padded_height,
-                       int first_owned, int owned_rows, GaussQ15 q);
+                       int first_owned, int owned_rows, GaussQ15 q, int low, int high);

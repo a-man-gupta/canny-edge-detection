@@ -13,35 +13,79 @@ hysteresis_words(int, int, const uint8_t*, uint8_t*, std::vector<size_t>&);
 
 void hysteresis_slab(int w, int h, const uint8_t *labels, uint8_t *edges,
                      std::vector<size_t> &queue) {
-  if (w > 0 && w % 64 == 0 && h > 0 && __builtin_cpu_supports("avx512bw") &&
+  if (w > 0 && h > 0 && __builtin_cpu_supports("avx512bw") &&
       (w == 256 ? track256(h, labels, edges, queue)
                 : hysteresis_words(w, h, labels, edges, queue)))
     return;
   track<true, true>(w, h, labels, edges, queue);
 }
 
+// Queue only the unreached weak pixels touching the partially propagated mask.
+static void finish_frontier(int w, int h, const uint8_t *labels, uint8_t *out,
+                            const uint64_t *reached, const uint64_t *weak, int pitch) {
+  static thread_local std::vector<size_t> frontier;
+  frontier.clear();
+  const int words = (w - 1) / 64 + 1;
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < words; ++x) {
+      size_t i = size_t(y)*pitch+x;
+      uint64_t pending = weak[i] & ~reached[i];
+      if (!pending) continue;
+      uint64_t adjacent = 0;
+      for (int dy = std::max(-1,-y); dy <= std::min(1,h-1-y); ++dy) {
+        const auto *row = reached + size_t(y+dy)*pitch;
+        adjacent |= row[x] | (row[x]<<1) | (row[x]>>1);
+        if (x) adjacent |= row[x-1]>>63;
+        if (x+1<words) adjacent |= row[x+1]<<63;
+      }
+      for (uint64_t bits = adjacent & pending; bits; bits &= bits-1) {
+        size_t p = size_t(y)*w + x*64 + __builtin_ctzll(bits);
+        out[p] = 255;
+        frontier.push_back(p);
+      }
+    }
+  }
+  for (size_t k=0; k<frontier.size(); ++k) {
+    size_t p=frontier[k];
+    int y=p/w, x=p%w;
+    for (int dy=std::max(-1,-y); dy<=std::min(1,h-1-y); ++dy)
+      for (int dx=std::max(-1,-x); dx<=std::min(1,w-1-x); ++dx) {
+        size_t q=size_t(y+dy)*w+x+dx;
+        if (labels[q]==1 && !out[q]) { out[q]=255; frontier.push_back(q); }
+      }
+  }
+}
+
 // Pack labels, propagate reachability, then write the edge bytes.
 __attribute__((target("avx512bw,avx512vl"))) static bool
 hysteresis_words(int w, int h, const uint8_t *labels, uint8_t *out,
                  std::vector<size_t> &scratch) {
-  const int words = w / 64, pitch = words + 2;
+  const int words = (w - 1) / 64 + 1, pitch = words + 2;
   const size_t plane = (size_t(h) + 2) * pitch;
   // A one-word border makes all eight neighbor reads valid. Reuse the caller's
   // allocation.
-  scratch.assign(plane * 2, 0);
+  if (scratch.size() < plane * 2) scratch.resize(plane * 2);
+  // Packing overwrites both interiors. Only the reached plane reads halo words.
+  std::fill_n(scratch.data(), pitch, 0);
+  std::fill_n(scratch.data() + plane - pitch, pitch, 0);
+  for (int y = 1; y <= h; ++y) {
+    auto *row = scratch.data() + size_t(y) * pitch;
+    row[0] = row[pitch - 1] = 0;
+  }
   uint64_t *reached = scratch.data() + pitch + 1;
   uint64_t *weak = reached + plane;
   const auto one = _mm512_set1_epi8(1), two = _mm512_set1_epi8(2);
   for (int y = 0; y < h; ++y)
     for (int x = 0; x < words; ++x) {
       const auto *p = labels + size_t(y) * w + x * 64;
-      const auto values = _mm512_loadu_si512(p);
+      const int count = std::min(64, w - x*64);
+      const auto values = count == 64 ? _mm512_loadu_si512(p) : _mm512_maskz_loadu_epi8((1ULL<<count)-1,p);
       size_t i = size_t(y) * pitch + x;
       weak[i] = _mm512_cmpeq_epi8_mask(values, one);
       reached[i] = _mm512_cmpeq_epi8_mask(values, two);
     }
   // The bounded sweeps leave long winding paths to the linear-time queue.
-  bool previous_changed = true;
+  bool previous_changed = true, resume = false;
   for (int sweep = 0, dir = 1; sweep < 16; ++sweep, dir = -dir) {
     bool changed = false;
     for (int row = 0; row < h; ++row) {
@@ -68,16 +112,18 @@ hysteresis_words(int w, int h, const uint8_t *labels, uint8_t *out,
     if (!changed && !previous_changed)
       break;
     previous_changed = changed;
-    if (sweep == 15)
-      return false;
+    if (sweep == 15) resume = true;
   }
   for (int y = 0; y < h; ++y)
     for (int x = 0; x < words; ++x) {
       uint64_t bits = reached[size_t(y) * pitch + x];
       auto *p = out + size_t(y) * w + x * 64;
-      _mm512_storeu_si512(p, _mm512_maskz_set1_epi8(bits, -1));
+      const int count = std::min(64, w - x*64);
+      auto bytes = _mm512_maskz_set1_epi8(bits, -1);
+      if (count == 64) _mm512_storeu_si512(p, bytes);
+      else _mm512_mask_storeu_epi8(p,(1ULL<<count)-1,bytes);
     }
-  scratch.clear();
+  if (resume) finish_frontier(w,h,labels,out,reached,weak,pitch);
   return true;
 }
 
