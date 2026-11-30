@@ -1,5 +1,6 @@
 #include "../pipeline/canny_tiled.hpp"
 #include "../reference/hysteresis.hpp"
+#include "../kernels/gaussian/gaussian_avg.hpp"
 #include <omp.h>
 #include <algorithm>
 #include <cstdlib>
@@ -16,7 +17,12 @@ using Bytes = std::vector<uint8_t>;
 static void reference(const Bytes &src, Bytes &labels, Bytes &edges, int w, int h,
                       GaussQ15 q, int low, int high) {
     Bytes blur(src.size());
+#ifdef GAUSS_Q15
     gaussian_ref_q(w,h,src.data(),blur.data(),q);
+#else
+    (void)q;
+    gaussian_avg_ref(w,h,src.data(),blur.data());   // vpavgb binomial blur, bit-exact with the pipeline
+#endif
     std::vector<int16_t> mag(src.size()), gx(src.size()), gy(src.size());
     for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
         auto pixel=[&](int dy,int dx) {

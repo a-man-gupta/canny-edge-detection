@@ -146,7 +146,7 @@ clean:
 build/canny_hysteresis.o: src/kernels/hysteresis/hysteresis_kernel.cpp src/kernels/hysteresis/hysteresis_kernel.hpp src/kernels/hysteresis/detail/hysteresis_support.inc | build
 	$(CXX) $(HYSTERESIS_FLAGS) -c $< -o $@
 
-build/canny_tiled.x: src/drivers/driver_tiled.cpp src/pipeline/canny_tiled.cpp src/pipeline/canny_tiled.hpp src/kernels/nms/detail/nms_impl.hpp src/kernels/gaussian/gaussian_kernel.cpp src/kernels/gaussian/gaussian_kernel.hpp src/kernels/gaussian/detail/gaussian_support.inc src/kernels/gaussian/detail/gaussian_native_image.hpp src/kernels/gaussian/detail/gaussian_native.hpp src/reference/hysteresis.hpp build/kernel_sobel.o build/kernel_nms.o build/canny_hysteresis.o
+build/canny_tiled.x: src/drivers/driver_tiled.cpp src/pipeline/canny_tiled.cpp src/pipeline/canny_tiled.hpp src/kernels/nms/detail/nms_impl.hpp src/kernels/gaussian/gaussian_kernel.cpp src/kernels/gaussian/gaussian_avg.cpp src/kernels/gaussian/gaussian_avg.hpp src/kernels/gaussian/gaussian_kernel.hpp src/kernels/gaussian/detail/gaussian_support.inc src/kernels/gaussian/detail/gaussian_native_image.hpp src/kernels/gaussian/detail/gaussian_native.hpp src/reference/hysteresis.hpp build/kernel_sobel.o build/kernel_nms.o build/canny_hysteresis.o
 	$(CXX) $(GAUSSIAN_FLAGS) -fopenmp $(filter %.cpp %.o,$^) -o $@
 
 .PHONY: check-tiled
@@ -165,7 +165,7 @@ check-tiled: build/canny_tiled.x build/canny_fast.x
 build/kernel_sobel10.o: src/kernels/sobel/kernel_sobel.cpp src/kernels/sobel/kernel_sobel.hpp Makefile | build
 	$(CXX) $(SOBEL_FLAGS) -DSOBEL_ROWS=10 -c $< -o $@
 
-build/canny_tall.x: src/drivers/driver_tiled.cpp src/pipeline/canny_tiled.cpp src/pipeline/canny_tiled.hpp src/kernels/nms/detail/nms_impl.hpp src/kernels/gaussian/gaussian_kernel.cpp src/kernels/gaussian/gaussian_kernel.hpp src/kernels/gaussian/detail/gaussian_support.inc src/kernels/gaussian/detail/gaussian_native_image.hpp src/kernels/gaussian/detail/gaussian_native.hpp src/reference/hysteresis.hpp build/kernel_sobel10.o build/kernel_nms.o build/canny_hysteresis.o
+build/canny_tall.x: src/drivers/driver_tiled.cpp src/pipeline/canny_tiled.cpp src/pipeline/canny_tiled.hpp src/kernels/nms/detail/nms_impl.hpp src/kernels/gaussian/gaussian_kernel.cpp src/kernels/gaussian/gaussian_avg.cpp src/kernels/gaussian/gaussian_avg.hpp src/kernels/gaussian/gaussian_kernel.hpp src/kernels/gaussian/detail/gaussian_support.inc src/kernels/gaussian/detail/gaussian_native_image.hpp src/kernels/gaussian/detail/gaussian_native.hpp src/reference/hysteresis.hpp build/kernel_sobel10.o build/kernel_nms.o build/canny_hysteresis.o
 	$(CXX) $(GAUSSIAN_FLAGS) -DSOBEL_ROWS=10 -fopenmp $(filter %.cpp %.o,$^) -o $@
 
 # Reproduce the selected full-pipeline configuration on ECE024.
@@ -179,13 +179,13 @@ fusion: build/canny_fast.x
 	OMP_PLACES=cores OMP_PROC_BIND=close CANNY_MASK_SEEDS=1 taskset -c $(FUSION_CORES) $< $(FUSION_WIDTH) $(FUSION_HEIGHT) $(FUSION_THREADS) 320 7 $(FUSION_IMAGE) row
 
 MPICXX ?= /usr/lib64/openmpi/bin/mpicxx
-build/canny_mpi.x: src/drivers/driver_mpi.cpp src/pipeline/canny_tiled.cpp src/pipeline/canny_tiled.hpp src/kernels/nms/detail/nms_impl.hpp src/kernels/gaussian/gaussian_kernel.cpp src/kernels/gaussian/gaussian_kernel.hpp src/kernels/gaussian/detail/gaussian_support.inc src/kernels/gaussian/detail/gaussian_native_image.hpp src/kernels/gaussian/detail/gaussian_native.hpp build/kernel_sobel10.o build/kernel_nms.o build/canny_hysteresis.o
+build/canny_mpi.x: src/drivers/driver_mpi.cpp src/pipeline/canny_tiled.cpp src/pipeline/canny_tiled.hpp src/kernels/nms/detail/nms_impl.hpp src/kernels/gaussian/gaussian_kernel.cpp src/kernels/gaussian/gaussian_avg.cpp src/kernels/gaussian/gaussian_avg.hpp src/kernels/gaussian/gaussian_kernel.hpp src/kernels/gaussian/detail/gaussian_support.inc src/kernels/gaussian/detail/gaussian_native_image.hpp src/kernels/gaussian/detail/gaussian_native.hpp build/kernel_sobel10.o build/kernel_nms.o build/canny_hysteresis.o
 	$(MPICXX) $(GAUSSIAN_FLAGS) -DOMPI_SKIP_MPICXX -DSOBEL_ROWS=10 -fopenmp $(filter %.cpp %.o,$^) -o $@
 
 build/kernel_sobel_fast.o: src/kernels/sobel/kernel_sobel.cpp src/kernels/sobel/kernel_sobel.hpp Makefile | build
 	$(CXX) $(SOBEL_FLAGS) -DSOBEL_ROWS=10 -c $< -o $@
 
-build/canny_fast.x: src/drivers/driver_tiled.cpp src/pipeline/canny_tiled.cpp src/pipeline/canny_tiled.hpp src/kernels/nms/detail/nms_impl.hpp src/kernels/gaussian/gaussian_kernel.cpp src/kernels/gaussian/gaussian_kernel.hpp src/kernels/gaussian/detail/gaussian_support.inc src/kernels/gaussian/detail/gaussian_native_image.hpp src/kernels/gaussian/detail/gaussian_native.hpp build/kernel_sobel_fast.o build/kernel_nms.o build/canny_hysteresis.o
+build/canny_fast.x: src/drivers/driver_tiled.cpp src/pipeline/canny_tiled.cpp src/pipeline/canny_tiled.hpp src/kernels/nms/detail/nms_impl.hpp src/kernels/gaussian/gaussian_kernel.cpp src/kernels/gaussian/gaussian_avg.cpp src/kernels/gaussian/gaussian_avg.hpp src/kernels/gaussian/gaussian_kernel.hpp src/kernels/gaussian/detail/gaussian_support.inc src/kernels/gaussian/detail/gaussian_native_image.hpp src/kernels/gaussian/detail/gaussian_native.hpp build/kernel_sobel_fast.o build/kernel_nms.o build/canny_hysteresis.o
 	$(CXX) $(GAUSSIAN_FLAGS) -DSOBEL_ROWS=10 -fopenmp $(filter %.cpp %.o,$^) -o $@
 
 # Snapshot the selected pipeline's linked code, including the OpenMP worker.
@@ -209,3 +209,15 @@ report: build/canny_fast.x all build/gaussian_l1.x build/hysteresis_l1.x
 
 bench-ab: build/canny_fast.x
 	python3 scripts/bench_report.py --inputs "$(INPUTS)" --cores "$(CORES)" --trials "$(TRIALS)" --base "$(BASE)" --max-regression-pct "$(MAX_REGRESSION_PCT)"
+
+
+# ---- Gaussian: vpavgb binomial (default in the fused pipeline) vs the old Q15 kernel ----
+# canny_q15.x: same pipeline with the old Q15 ring Gaussian, for A/B timing.
+build/canny_q15.x: src/drivers/driver_tiled.cpp src/pipeline/canny_tiled.cpp src/pipeline/canny_tiled.hpp src/kernels/nms/detail/nms_impl.hpp src/kernels/gaussian/gaussian_kernel.cpp src/kernels/gaussian/gaussian_avg.cpp src/kernels/gaussian/gaussian_kernel.hpp src/kernels/gaussian/detail/gaussian_support.inc src/reference/hysteresis.hpp build/kernel_sobel_fast.o build/kernel_nms.o build/canny_hysteresis.o
+	$(CXX) $(GAUSSIAN_FLAGS) -DSOBEL_ROWS=10 -DGAUSS_Q15 -fopenmp $(filter %.cpp %.o,$^) -o $@
+
+# Standalone L1 timing + peak of the vpavgb kernel against the Q15 ring (one Sobel pass of tile work).
+build/gaussian_avg_bench.x: src/drivers/gaussian_avg_bench.cpp src/kernels/gaussian/gaussian_avg.cpp src/kernels/gaussian/gaussian_avg.hpp src/kernels/gaussian/gaussian_kernel.cpp src/common/perf_counter.hpp | build
+	$(CXX) $(GAUSSIAN_FLAGS) -c src/kernels/gaussian/gaussian_avg.cpp -o build/gaussian_avg.o
+	$(CXX) $(GAUSSIAN_FLAGS) -c src/kernels/gaussian/gaussian_kernel.cpp -o build/gaussian_kernel_bench.o
+	$(CXX) $(DRIVER_FLAGS) $< build/gaussian_avg.o build/gaussian_kernel_bench.o -o $@

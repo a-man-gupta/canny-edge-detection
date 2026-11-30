@@ -1,5 +1,6 @@
 #include "canny_tiled.hpp"
 #include "../kernels/sobel/kernel_sobel.hpp"
+#include "../kernels/gaussian/gaussian_avg.hpp"
 #include "../kernels/nms/kernel_nms.hpp"
 #include "../kernels/nms/detail/nms_impl.hpp"
 #include "../kernels/hysteresis/hysteresis_kernel.hpp"
@@ -19,6 +20,8 @@ constexpr int TILE_ROWS = 64;                  // label rows per tile
 constexpr int PASS_ROWS = SOBEL_ROWS - 2;      // label rows per Sobel + NMS pass (8)
 constexpr int BLUR_ROWS = TILE_ROWS + 4;       // blurred rows one tile can need (68)
 constexpr int PREFETCH_ROWS = PASS_ROWS;       // fetch image rows one pass ahead
+static_assert(GAUSS_AVG_OUT_STRIDE == SOBEL_IN_STRIDE && (SOBEL_ROWS + 2) % 4 == 0 && PASS_ROWS % 4 == 0);
+constexpr int PAD_STRIDE = 448;               // vpavgb Gaussian: one padded edge-tile input row
 static_assert(PASS_ROWS > 0 && PASS_ROWS % 2 == 0 && TILE_ROWS % PASS_ROWS == 0);
 
 // Per-worker buffers, reused for every tile the worker runs.
@@ -30,7 +33,10 @@ struct Scratch {
     alignas(64) int16_t gradient[3 * SOBEL_PLANE]{};   // M, Gx, Gy for SOBEL_ROWS rows
     // One label row per interior Sobel row. NMS and both thresholds fill this before the strip is reused.
     alignas(64) uint8_t labels[PASS_ROWS * SOBEL_MAX_WIDTH]{};
-    explicit Scratch(int width): gaussian(gaussian_work_create(width + 64), gaussian_work_destroy) {}
+    // vpavgb Gaussian, edge tiles only: input rows with the columns outside the image reflected in.
+    alignas(64) uint8_t pad[(SOBEL_ROWS + 6) * PAD_STRIDE]{};
+    explicit Scratch(int width)
+        : gaussian(gaussian_work_create(width + 64), gaussian_work_destroy) {}
 };
 
 Scratch &worker_scratch(int width) {
@@ -114,12 +120,54 @@ void tile(const uint8_t *image, uint8_t *out, int w, int h, int x, int y,
         std::fill(dst, dst + begin, dst[begin]);
         std::fill(dst + end, dst + input_cols, dst[end - 1]);
     };
+#ifndef GAUSS_Q15
+    // ==================== VPAVGB GAUSSIAN: BLURRED ROWS [j0, j0 + n) IN ONE CALL ====================
+    // Blurred row j is image row (y - 2 + j); its 5x5 window needs image rows (y - 4 + j) .. (y + j).
+    // Kernel column 0 is image column x - 4, so output column i is image column x - 2 + i (Sobel's input).
+    const int avg_cols = (input_cols + 31) / 32 * 32;
+    const bool inside = x - 4 >= 0 && x + avg_cols <= w;       // no column of the window leaves the image
+    [[maybe_unused]] auto blur_rows = [&](int j0, int n) {
+        const uint8_t *rows[SOBEL_ROWS + 6];
+        for (int i = 0; i < n + 4; ++i) {
+            const uint8_t *src = image + size_t(reflect(y - 4 + j0 + i, h)) * w;
+            if (inside) { rows[i] = src + (x - 4); continue; }
+            // Edge tile: copy the columns inside the image, mirror the few outside (column -c -> c, w-1+c -> w-1-c).
+            uint8_t *p = s.pad + i * PAD_STRIDE;
+            const int c0 = x - 4, lo = std::max(0, c0), hi = std::min(w, c0 + avg_cols + 4);
+            std::memcpy(p + (lo - c0), src + lo, hi - lo);
+            for (int c = c0; c < lo; ++c) p[c - c0] = src[-c];
+            for (int c = hi; c < c0 + avg_cols + 4; ++c) p[c - c0] = src[std::max(0, 2 * (w - 1) - c)];
+            rows[i] = p;
+        }
+        for (int i = n + 4; i < n + 4 + PREFETCH_ROWS; ++i)     // next pass's image rows
+            prefetch(image + size_t(reflect(y - 4 + j0 + i, h)) * w + std::max(0, x - 4), std::min(w, avg_cols + 4));
+        gaussian_avg_kernel(rows, n, s.blur + j0 * SOBEL_IN_STRIDE, avg_cols);
+        // Same borders as the Q15 path: rows above/below the image repeat the first/last blurred row,
+        // columns left/right of the image repeat the edge pixel.
+        const int col_begin = std::max(0, 2 - x), col_end = std::min(input_cols, w - x + 2);
+        for (int j = j0; j < j0 + n; ++j) {
+            uint16_t *dst = s.blur + j * SOBEL_IN_STRIDE;
+            const int row = y - 2 + j;
+            if (row < 0 || row >= h)
+                std::memcpy(dst, s.blur + (std::clamp(row, 0, h - 1) - (y - 2)) * SOBEL_IN_STRIDE, input_cols * sizeof(uint16_t));
+            std::fill(dst, dst + col_begin, dst[col_begin]);
+            std::fill(dst + col_end, dst + input_cols, dst[col_end - 1]);
+        }
+    };
+#endif
+    auto new_rows = [&](int j0, int n) {
+#ifndef GAUSS_Q15
+        if constexpr (!staged) { blur_rows(j0, n); return; }
+#endif
+        for (int j = j0; j < j0 + n; ++j) blurred_row(j);
+    };
+
     // ==================== PASSES: 12 BLURRED -> 10 GRADIENT -> 8 LABEL ROWS ====================
     double start = 0;
     if constexpr (profile) start = omp_get_wtime();
-    for (int j = 0; j < 4; ++j) blurred_row(j);                 // rows shared with the first pass
     for (int r = 0; r < height; r += PASS_ROWS) {
-        for (int j = r + 4; j < r + SOBEL_ROWS + 2; ++j) blurred_row(j);   // 8 new rows
+        // First pass: all 12 rows. Later passes: the 8 new rows (4 are shared with the pass before).
+        if (r == 0) new_rows(0, SOBEL_ROWS + 2); else new_rows(r + 4, PASS_ROWS);
         if constexpr (profile) { double now=omp_get_wtime(); times[0]+=now-start; start=now; }
         sobel_kernel(s.blur + r * SOBEL_IN_STRIDE, s.gradient, sobel_cols);
         // Gradient row 0 is the halo above the first label; label column 0 is Sobel column 1.
@@ -187,6 +235,12 @@ void canny_tiled(const uint8_t *image, uint8_t *labels, uint8_t *edges, int w, i
 
         // ==================== STAGED ONLY: BLUR THE WHOLE IMAGE ====================
         if (mode == FusionMode::staged) {
+#ifndef GAUSS_Q15
+            // Comparison mode only: the vpavgb blur of the whole image, scalar, by one worker.
+#pragma omp single
+            gaussian_avg_ref(w, h, image, full_blur.data());
+            (void)aligned;
+#else
             auto *row = gaussian_scratch(scratch.gaussian.get());
 #pragma omp for schedule(static)
             for (int y = 0; y < h; ++y) {
@@ -199,6 +253,7 @@ void canny_tiled(const uint8_t *image, uint8_t *labels, uint8_t *edges, int w, i
                 for (int j = 0; j < 5; ++j) rows[j] = aligned + size_t(reflect(y + j - 2, h)) * pitch;
                 gaussian_vert_row(rows, full_blur.data() + size_t(y) * w, w, q);
             }
+#endif
         }
 
         // ==================== FILTERS: ONE TILE AT A TIME ====================
