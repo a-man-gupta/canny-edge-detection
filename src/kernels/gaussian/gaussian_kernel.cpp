@@ -15,7 +15,6 @@
 // two allocation slots; plain pointers keep the load/store micro-fused.
 #define KEEP(p) asm("" : "+r"(p))
 
-
 // Fused Gaussian: horizontal five-tap sum, then the vertical sum and byte pack.
 // Five taps share three weights because the Gaussian is symmetric.
 #define LOAD(p, dst)         ((dst) = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)))

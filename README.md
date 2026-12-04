@@ -2,8 +2,13 @@
 
 The optimized Canny pipeline reads an 8-bit grayscale image and returns an edge map. OpenMP workers run Gaussian blur, Sobel, non-maximum suppression (NMS) and double thresholding on local tiles. Hysteresis connects edges across the resulting labels.
 
-On ECE024 run `make report CORES=1,8,16 TRIALS=7` for native 1080p and 4K latency,
-scalar speedup, and single-core L1 integer throughput beside each kernel’s modeled peak.
+From the checkout on ECE024, check the tiled output and then benchmark the pipeline:
+
+```sh
+make check-tiled && make report CORES=1,8,16 TRIALS=7
+```
+
+The first target checks correctness on small images. The report measures native 1080p and 4K latency using each requested core count and shows scalar speedup. Its separate single-core L1 table reports useful integer ops/core cycle and percent of modeled peak. In this revision the standalone Gaussian benchmark uses AVX-512; the fused pipeline calls the AVX2 Gaussian row functions.
 See [driver options](src/drivers/README.md) for per-stage timing and revision comparisons.
 
 
@@ -34,6 +39,8 @@ For your own image set FUSION_IMAGE, FUSION_WIDTH and FUSION_HEIGHT. Use headerl
 | Double threshold | Same NMS loop | One label per pixel | [Threshold README](src/kernels/threshold/README.md) |
 | Hysteresis | [hysteresis_kernel.cpp](src/kernels/hysteresis/hysteresis_kernel.cpp) | 32 byte lanes in the seed scan, then a queue | [Hysteresis README](src/kernels/hysteresis/README.md) |
 | Tiling and OpenMP | [canny_tiled.cpp](src/pipeline/canny_tiled.cpp) | Up to 64 rows × 320 columns per tile | [OpenMP README](src/pipeline/README.md) |
+
+For the current `make fusion` run, start with `filter_tile` in [canny_tiled.cpp](src/pipeline/canny_tiled.cpp) to follow one tile, then read `canny_avg_tiled` to see how OpenMP divides the image. The [previous implementation](src/pipeline/canny_tiled_old.cpp) supports the comparison modes and per-stage profiling.
 
 ## Hardware and peak throughput
 

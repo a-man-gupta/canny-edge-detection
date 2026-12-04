@@ -91,9 +91,22 @@ int main(int argc,char **argv) {
     }
     struct Sample { double total,filter,track; };
     std::vector<Sample> samples;
+    // The normal fusion run uses the AVG pipeline. Historical modes and per-stage
+    // instrumentation remain available to the benchmark through the comparison implementation.
+    const bool mask_seeds = std::getenv("CANNY_MASK_SEEDS") != nullptr;
+    auto run_pipeline = [&](double &filter_ms, double &track_ms) {
+#ifdef CANNY_PRODUCTION_AVG
+        if (mode == FusionMode::row && mask_seeds && !std::getenv("CANNY_STAGE_TIMES")) {
+            canny_avg_tiled(input.get(), labels.get(), edges.get(), w, h, 60, 120, strip, filter_ms, track_ms);
+            return;
+        }
+#endif
+        canny_tiled(input.get(), labels.get(), edges.get(), w, h, q, 60, 120, strip,
+                    filter_ms, track_ms, mode, mask_seeds);
+    };
     for (int i=-1;i<trials;++i) {
         double f,t;
-        canny_tiled(input.get(),labels.get(),edges.get(),w,h,q,60,120,strip,f,t,mode,std::getenv("CANNY_MASK_SEEDS")!=nullptr);
+        run_pipeline(f, t);
         if (!std::equal(expected.begin(),expected.end(),labels.get()) || !std::equal(truth.begin(),truth.end(),edges.get())) {
             auto &obs=!std::equal(expected.begin(),expected.end(),labels.get()) ? labels : edges;
             auto &exp=!std::equal(expected.begin(),expected.end(),labels.get()) ? expected : truth;
@@ -120,8 +133,7 @@ int main(int argc,char **argv) {
         if(!command("enable")) return 2;
         for(int i=0;i<32;++i) {
             double f,t;
-            canny_tiled(input.get(),labels.get(),edges.get(),w,h,q,60,120,strip,f,t,mode,
-                        std::getenv("CANNY_MASK_SEEDS")!=nullptr);
+            run_pipeline(f, t);
         }
         if(!command("disable")) { std::fprintf(stderr,"perf disable acknowledgement failed\n"); return 2; }
         if(!std::equal(expected.begin(),expected.end(),labels.get()) || !std::equal(truth.begin(),truth.end(),edges.get())) { std::fprintf(stderr,"profile output mismatch\n"); return 1; }

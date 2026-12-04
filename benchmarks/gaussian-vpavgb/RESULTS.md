@@ -84,3 +84,22 @@ with vperm2i128 + 4 vpalignr (port 5). Outputs identical. cpus 8 and 14, two rou
 unaligned (current) 1,139-1,146 cycles/pass (69% of peak) vs aligned + vpalignr 1,316-1,344 (59-60%):
 **16% slower**. Removing the split loads costs 5 port-5 shuffles per row, more than the splits cost. Kept unaligned.
 (The pipeline's image rows are also not 32-byte aligned: tile columns start at x - 4 = 320k - 3.)
+
+## Quiet-machine run, new production pipeline (2026-12-03 09:08, load 0.5)
+
+`canny_fast.x` with CANNY_MASK_SEEDS=1 (row mode) runs `canny_avg_tiled` (src/pipeline/canny_tiled.cpp, vpavgb only);
+`canny_q15.x` runs the comparison file canny_tiled_old.cpp with the Q15 Gaussian. Both bit-exact against their
+references. Photo inputs, 21 trials each, median of 3 alternating rounds. 1 thread: taskset cpu2; 8/16 threads:
+OMP_PLACES=cores OMP_PROC_BIND=spread.
+
+| | Filters Q15 -> vpavgb | Total Q15 -> vpavgb | Total change |
+|---|---|---|---|
+| 1080p, 1 thread | 2.32 -> 1.74 ms | 3.35 -> 2.38 ms | -29% |
+| 4K, 1 thread | 9.60 -> 7.67 ms | 12.21 -> 10.36 ms | -15% |
+| 1080p, 8 threads | 0.48 -> 0.38 ms | 0.67 -> 0.56 ms | -17% |
+| 4K, 8 threads | 1.82 -> 1.43 ms | 2.35 -> 1.97 ms | -16% |
+| 1080p, 16 threads | 0.34 -> 0.24 ms | 0.60 -> 0.48 ms | -20% |
+| 4K, 16 threads | 1.08 -> 0.81 ms | 1.75 -> 1.49 ms | -15% |
+
+At 4K/16 threads tracking (hysteresis) is 0.69 of 1.49 ms (46%). 1080p/1 thread tracking differs
+(1.03 vs 0.64 ms) between the two builds; not yet explained (different edge sets, or the old file's tracking path).

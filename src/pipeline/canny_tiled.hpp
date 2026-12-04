@@ -1,38 +1,26 @@
 #pragma once
 #include "../kernels/gaussian/gaussian_kernel.hpp"
 
-// =====================================================================================
-// Fused, tiled Canny: Gaussian -> Sobel -> NMS + threshold per tile, then hysteresis.
+// Each OpenMP worker filters its own tiles (up to 320 columns by 64 label rows).
+// In the default AVG build, Gaussian uses rounded byte averages over a 5x5 window.
+// It writes blurred pixels directly into the worker's 16-bit Sobel input buffer.
 //
-// 1. Tiles. OpenMP splits the label image into tiles of up to 64 rows x `strip` columns
-//    (strip = 64..320, 320 in production). Each worker owns its tiles and its scratch.
+// One full-width production pass:
+//   Gaussian supplies 12 blurred rows -> Sobel produces 10 gradient rows
+//                                     -> NMS + threshold writes 8 label rows.
+// Slide down 8 rows, retain the last 4 blurred rows and compute the next 8.
+// Across the tile, 320 label columns need 322 gradient columns including neighbors.
+// Sobel rounds up to 352 (groups of 32), requiring 354 blurred columns.
+// AVG computes these in 32-column groups, with padding at image edges.
 //
-// 2. One tile, eight label rows per pass (64-row tile = 8 passes):
-//
-//      image rows ──expand + horiz──▶ 5-row Gaussian ring ──vert──▶ blurred rows (uint16)
-//                                                                       │ 12 rows
-//                                                                       ▼
-//                                                Sobel (SOBEL_ROWS = 10): M, Gx, Gy planes
-//                                                                       │ 10 rows
-//                                                                       ▼
-//                                         NMS + threshold, one call per strip: uint8 labels
-//                                                                       │ 8 rows
-//                                                                       ▼
-//                                                         written directly for complete blocks
-//
-//    Sobel needs one blurred row above and below its 10 rows, NMS one magnitude row above and
-//    below its 8: that is 12 -> 10 -> 8. Consecutive passes share 4 blurred rows, so each pass
-//    after the first makes only 8 new ones. The blurred rows of a whole tile (64 + 4 = 68) sit in
-//    one buffer and Sobel starts 8 rows lower each pass, so no rows are copied between passes.
-//
-//    Columns, for strip = 320: NMS works on 320 (a multiple of 64), Sobel on 352 (322 rounded up
-//    to 32), its input has 354 (one extra column each side), and Gaussian filters 358 image columns including its halo,
-//    rounded to 368 where the remaining input row allows.
-//
-// 3. Hysteresis. After every tile has written labels, each worker tracks edges in its own
-//    horizontal slab, then workers iteratively finish the paths that cross slab seams.
-// =====================================================================================
+// Once all tiles finish, workers track edges in horizontal strips and propagate
+// connections across strip boundaries. GAUSS_Q15 selects the weighted comparison build.
 
+// Active AVG pipeline used by make fusion.
+void canny_avg_tiled(const uint8_t *image, uint8_t *labels, uint8_t *edges, int w, int h,
+                     int low, int high, int strip, double &filter_ms, double &track_ms);
+
+// Comparison entry points are implemented in canny_tiled_old.cpp.
 // row: tiles in row-major order (production). morton: tiles in Z order.
 // staged: blur the whole image first, then run Sobel + NMS per tile (the partly fused version).
 enum class FusionMode { row, morton, staged };
