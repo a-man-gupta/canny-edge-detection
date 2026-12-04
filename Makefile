@@ -5,7 +5,7 @@
 #   make check      correctness: pipeline == scalar baseline (labels and edges), many sizes
 #   make frame      one 4K photo frame, baseline vs pipeline (THREADS=16 by default)
 #   make l1         the four kernels on L1-resident data, pinned to core $(CORE)
-#   make sweep      image-size sweep and thread scaling -> results/*.csv  (takes ~10 min)
+#   make sweep      image-size sweep and thread scaling -> results/*.csv  (5 repeats, ~10 min)
 #   make asm        disassembly of the kernels -> build/*.S
 #   make clean
 #
@@ -72,8 +72,8 @@ check: all
 	CHECK_ONLY=1 ./$(B)/l1_gaussian.x
 	CHECK_ONLY=1 ./$(B)/l1_sobel.x
 	CHECK_ONLY=1 ./$(B)/l1_nms.x
-	./$(B)/l1_hysteresis.x sparse | head -1
-	./$(B)/l1_hysteresis.x dense | head -1
+	./$(B)/l1_hysteresis.x sparse > $(B)/hyst-sparse.log && head -1 $(B)/hyst-sparse.log
+	./$(B)/l1_hysteresis.x dense > $(B)/hyst-dense.log && head -1 $(B)/hyst-dense.log
 	@echo "all checks passed"
 
 frame: $(B)/canny_frame.x

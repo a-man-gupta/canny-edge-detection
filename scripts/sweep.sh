@@ -13,7 +13,7 @@
 # baseline (the program exits on any difference).
 set -euo pipefail
 TRIALS=${TRIALS:-21}
-REPEATS=${REPEATS:-3}
+REPEATS=${REPEATS:-5}
 CORES=${CORES:-"2 4 6 8 10 12 14"}
 mkdir -p results
 export OMP_PLACES=cores OMP_PROC_BIND=close
@@ -48,7 +48,7 @@ for rep in $(seq $REPEATS); do
 done
 
 # ---------- 3. kernels on L1-resident data, one pinned core ----------
-echo "core,kernel,cycles_per_pixel,ops_per_cycle" > results/l1.csv
+echo "core,kernel,cycles_per_pixel,ops_per_cycle" > results/l1.csv   # hysteresis: 256 x 8 = 2048-pixel tile
 for c in $CORES; do
   for k in gaussian sobel nms; do
     line=$(taskset -c $c ./build/l1_$k.x | tail -1)   # hot_bytes .. cpp X int_ops_per_cycle Y
@@ -56,7 +56,7 @@ for c in $CORES; do
   done
   for mode in sparse dense; do   # cycles per call, reference ops per cycle (median of 9)
     taskset -c $c ./build/l1_hysteresis.x $mode | tail -9 | sort -t, -k5 -n | sed -n 5p |
-      awk -F, -v m=$mode -v c=$c '{print c ",hysteresis_" m "," $4 "," $5}' >> results/l1.csv
+      awk -F, -v m=$mode -v c=$c '{printf "%s,hysteresis_%s,%.4f,%s\n", c, m, $4 / 2048, $5}' >> results/l1.csv
   done
 done
 echo "l1 done"

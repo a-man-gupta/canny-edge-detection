@@ -23,7 +23,7 @@ make            # builds everything into build/
 make check      # pipeline == scalar baseline on many sizes and patterns, plus the kernel checks
 make frame      # one 4K photo: baseline time, pipeline time, speedup (THREADS=16)
 make l1         # each kernel on L1-resident data, pinned to one core (CORE=10)
-make sweep      # all measurements in the report -> results/*.csv (about 10 minutes)
+make sweep      # all measurements in the report -> results/*.csv (5 repeats, about 10 minutes)
 make asm        # kernel disassembly -> build/*.S
 ```
 
