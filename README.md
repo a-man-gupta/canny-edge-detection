@@ -58,7 +58,7 @@ The program prints `RESULT ... baseline_ms=.. total_ms=.. speedup=.. exact`. It 
 | `scripts/` | Input generation, the measurement sweep, and the plots |
 | `results/` | The measured CSV files used in the report |
 | `report/` | The final report (PDF and LaTeX source) |
-| `archive/` | Earlier versions and experiments, kept for reference. None of it is built |
+| `archive/` | Earlier versions and experiments, kept for reference. None of it is built. It is in the git repository (branch `final`) but not in the submission zip |
 
 ## Settings
 
