@@ -1,229 +1,231 @@
+// The fused, tiled, parallel Canny pipeline. Overview and sizes: canny_tiled.hpp.
 #include "canny_tiled.hpp"
+#include "../kernels/gaussian/gaussian_kernel.hpp"
 #include "../kernels/sobel/kernel_sobel.hpp"
-#include "../kernels/gaussian/gaussian_avg.hpp"
 #include "../kernels/nms/kernel_nms.hpp"
 #include "../kernels/hysteresis/hysteresis_kernel.hpp"
 #include <algorithm>
 #include <cstring>
 #include <immintrin.h>
+#include <memory>
 #include <omp.h>
-#include <vector>
 #include <stdexcept>
+#include <vector>
 
-// How the stages connect and what sizes they use: see canny_tiled.hpp.
 namespace {
+// ==================== SIZES ====================
+constexpr int TILE_COLS = 320;                 // label columns per tile (5 NMS steps of 64)
 constexpr int TILE_ROWS = 64;                  // label rows per tile
-constexpr int PASS_ROWS = SOBEL_ROWS - 2;      // label rows per Sobel + NMS pass (8)
-constexpr int BLUR_ROWS = TILE_ROWS + 4;       // blurred rows one tile can need (68)
-constexpr int PREFETCH_ROWS = PASS_ROWS;       // fetch image rows one pass ahead
-static_assert(GAUSS_AVG_OUT_STRIDE == SOBEL_IN_STRIDE && (SOBEL_ROWS + 2) % 4 == 0 && PASS_ROWS % 4 == 0);
-constexpr int PAD_STRIDE = 448;               // vpavgb Gaussian: one padded edge-tile input row
-static_assert(PASS_ROWS == 8);
+constexpr int PASS_ROWS = SOBEL_ROWS - 2;      // label rows per pass: 10 Sobel rows - 2 halo = 8
+constexpr int BLUR_ROWS = TILE_ROWS + 4;       // blurred rows one tile needs: 64 + 2 above + 2 below
+constexpr int PREFETCH_ROWS = PASS_ROWS;       // prefetch image rows one pass ahead
+static_assert(PASS_ROWS == 8 && TILE_ROWS % PASS_ROWS == 0, "a tile is a whole number of passes");
+static_assert(TILE_COLS % 64 == 0 && (TILE_COLS + 2 + 31) / 32 * 32 <= SOBEL_MAX_WIDTH, "tile must fit the Sobel buffer");
 
-// Per-worker buffers, reused for every tile the worker runs.
+// ==================== PER-WORKER BUFFERS ====================
+// Allocated once per OpenMP worker (thread_local) and reused for every tile it runs, so no
+// two cores ever write the same buffer.
+//
+//   gaussian  temp row (384 int16) + 5-row ring of horizontal rows (pitch 416 int16)  ~ 4.9 KB
+//   blur      68 blurred rows x 480 uint16 (Sobel's input for the whole tile)       = 65,280 B
+//             Pass p uses rows 8p .. 8p+11, so the 4 rows shared by two passes are never copied.
+//   gradient  M, Gx, Gy planes, 10 rows x 480 int16 each                            = 28,800 B
+//   labels    8 rows x 384 bytes, used only for partial tiles at the right/bottom edge
+// What one Sobel step touches: 12 blurred rows x 12 lines + 30 gradient rows x 11 lines =
+// 474 cache lines, below the 512 lines of L1. The 480-element pitch (15 lines) spreads the row
+// starts over all 64 sets, so at most 9 lines want any one set.
 struct Scratch {
-    // Sobel input for the whole tile: row j is blurred image row (tile_y - 2 + j). Pass p hands
-    // Sobel the 12 rows starting at row 8p, so rows shared by two passes are never copied.
-    alignas(64) uint16_t blur[BLUR_ROWS * SOBEL_IN_STRIDE]{};
-    alignas(64) int16_t gradient[3 * SOBEL_PLANE]{};   // M, Gx, Gy for SOBEL_ROWS rows
-    // Temporary labels for partial tiles on the right and bottom edges.
-    alignas(64) uint8_t labels[PASS_ROWS * SOBEL_MAX_WIDTH]{};
-    // vpavgb Gaussian, edge tiles only: input rows with the columns outside the image reflected in.
-    alignas(64) uint8_t pad[(SOBEL_ROWS + 6) * PAD_STRIDE]{};
+  GaussianWork *gaussian = gaussian_work_create(TILE_COLS + 64);
+  alignas(64) uint16_t blur[BLUR_ROWS * SOBEL_IN_STRIDE]{};
+  alignas(64) int16_t gradient[3 * SOBEL_PLANE]{};
+  alignas(64) uint8_t labels[PASS_ROWS * SOBEL_MAX_WIDTH]{};
+  ~Scratch() { gaussian_work_destroy(gaussian); }
 };
 
-/// Map a Gaussian input row to a valid row by mirroring at the image border.
-/// For an image of height h, row -1 maps to 1 and row h maps to h - 2.
+// Mirror a row index into the image without repeating the edge row: -1 -> 1, h -> h - 2.
 int reflect(int y, int h) {
-    int period = 2 * (h - 1);
-    int t = y % period;
-    if (t < 0) t += period;
-    return std::min(t, period - t);
+  const int period = 2 * (h - 1);
+  int t = y % period;
+  if (t < 0) t += period;
+  return std::min(t, period - t);
 }
 
-/// Ask the CPU to bring the next pass's input bytes into cache early.
-/// Gaussian calls this with the start and length of a readable row segment.
+// Ask the CPU to start loading `bytes` bytes at p into L1 (one request per 64-byte line).
 void prefetch(const uint8_t *p, int bytes) {
-    for (int c = 0; c < bytes; c += 64) _mm_prefetch(reinterpret_cast<const char*>(p + c), _MM_HINT_T0);
-    _mm_prefetch(reinterpret_cast<const char*>(p + bytes - 1), _MM_HINT_T0);
+  for (int c = 0; c < bytes; c += 64) _mm_prefetch(reinterpret_cast<const char *>(p + c), _MM_HINT_T0);
+  _mm_prefetch(reinterpret_cast<const char *>(p + bytes - 1), _MM_HINT_T0);
 }
 
-/// Fill row_count blurred rows in this worker's Sobel input, starting at first_row.
-/// The 5x5 byte-average Gaussian reads row_count + 4 source rows. Interior tiles read
-/// the image directly. At the image border we supply the missing neighbors.
-void blur_avg_rows(const uint8_t *image, int w, int h, int x, int y, int first_row, int row_count,
-                   int input_cols, Scratch &scratch) {
-    const int vector_width = (input_cols + 31) / 32 * 32;
-    const bool inside_image = x - 4 >= 0 && x + vector_width <= w;       // no column of the window leaves the image
-    const uint8_t *rows[SOBEL_ROWS + 6];
-    for (int i = 0; i < row_count + 4; ++i) {
-        const uint8_t *src = image + size_t(reflect(y - 4 + first_row + i, h)) * w;
-        if (inside_image) {
-            rows[i] = src + (x - 4);
-            continue;
-        }
-        // Edge tile: copy the columns inside the image, mirror the few outside (column -c -> c, w-1+c -> w-1-c).
-        uint8_t *p = scratch.pad + i * PAD_STRIDE;
-        const int left = x - 4, copy_begin = std::max(0, left), copy_end = std::min(w, left + vector_width + 4);
-        std::memcpy(p + (copy_begin - left), src + copy_begin, copy_end - copy_begin);
-        for (int c = left; c < copy_begin; ++c) p[c - left] = src[-c];
-        for (int c = copy_end; c < left + vector_width + 4; ++c) p[c - left] = src[std::max(0, 2 * (w - 1) - c)];
-        rows[i] = p;
+// =====================================================================================
+// One tile: label rows [y, y + height) and columns [x, x + width) of `out`.
+// =====================================================================================
+void filter_tile(const uint8_t *image, uint8_t *out, int w, int h, int x, int y, int width, int height,
+                 const GaussQ15 &q, int low, int high, Scratch &s) {
+  // ==================== COLUMNS: work backwards from the labels ====================
+  const int nms_cols = (width + 63) / 64 * 64;              // NMS runs in steps of 64 columns
+  const int sobel_cols = (nms_cols + 2 + 31) / 32 * 32;     // + 1 neighbour each side, steps of 32
+  const int input_cols = sobel_cols + 2;                    // + Sobel's 3x3 halo
+  // Gaussian columns: image columns [left, left + gauss_cols), inside the image.
+  const int left = std::max(0, x - 4);
+  const int right = std::min(w, x + sobel_cols + 2);
+  const int gauss_cols = std::min(w - left, (right - left + 15) / 16 * 16);
+  // Sobel input column i is image column x - 2 + i = Gaussian column offset + i.
+  // Columns [begin, end) are inside the image; the rest repeat the edge pixel.
+  const int offset = x - 2 - left;
+  const int begin = std::max(0, -offset), end = std::min(input_cols, gauss_cols - offset);
+
+  // ==================== GAUSSIAN: 5-ROW RING ====================
+  // Ring row i holds the horizontal pass of image row reflect(first + i), in slot i % 5.
+  GaussianWork *work = s.gaussian;
+  const int first = std::clamp(y - 2, 0, h - 1) - 2;
+  int latest = -1;   // newest ring row computed so far
+  auto image_row = [&](int i) { return image + size_t(reflect(first + i, h)) * w + left; };
+  for (int i = 0; i < PREFETCH_ROWS; ++i) prefetch(image_row(i), gauss_cols);
+
+  // Blurred row j of the tile (image row y - 2 + j, clamped to the image) -> s.blur row j.
+  auto blurred_row = [&](int j) {
+    const int row = std::clamp(y - 2 + j, 0, h - 1);
+    uint16_t *dst = s.blur + j * SOBEL_IN_STRIDE;
+    // Bring the ring up to image row (row + 2): usually exactly one new image row.
+    const int last = row + 2 - first;
+    while (latest < last) {
+      ++latest;
+      int16_t *temp = gaussian_scratch(work);
+      gaussian_expand_row(image_row(latest), temp, gauss_cols);                   // uint8 -> Q6 int16
+      gaussian_horiz_row(temp, gaussian_ring_row(work, latest % 5), gauss_cols, q);   // -> ring slot
+      prefetch(image_row(latest + PREFETCH_ROWS), gauss_cols);
     }
-    // Request the next pass's input while the current rows are still hot.
-    const int first_col = std::max(0, x - 4);
-    const int prefetch_bytes = std::min(w - first_col, vector_width + 4);
-    for (int i = row_count + 4; i < row_count + 4 + PREFETCH_ROWS; ++i) {
-        const int source_row = reflect(y - 4 + first_row + i, h);
-        prefetch(image + size_t(source_row) * w + first_col, prefetch_bytes);
-    }
-    gaussian_avg_kernel(rows, row_count, scratch.blur + first_row * SOBEL_IN_STRIDE, vector_width);
-    // Sobel reads the nearest blurred pixel outside the image: repeat the first/last row,
-    // columns left/right of the image repeat the edge pixel.
-    const int col_begin = std::max(0, 2 - x), col_end = std::min(input_cols, w - x + 2);
-    for (int j = first_row; j < first_row + row_count; ++j) {
-        uint16_t *dst = scratch.blur + j * SOBEL_IN_STRIDE;
-        const int row = y - 2 + j;
-        if (row < 0 || row >= h) {
-            const int nearest = std::clamp(row, 0, h - 1) - (y - 2);
-            std::copy_n(scratch.blur + nearest * SOBEL_IN_STRIDE, input_cols, dst);
-        }
-        std::fill(dst, dst + col_begin, dst[col_begin]);
-        std::fill(dst + col_end, dst + input_cols, dst[col_end - 1]);
-    }
+    // Vertical pass over ring rows (row - 2 .. row + 2), written straight into Sobel's input.
+    const int16_t *rows[5];
+    for (int i = 0; i < 5; ++i) rows[i] = gaussian_ring_row(work, (last - 4 + i) % 5) + offset + begin;
+    gaussian_vert_row_u16(rows, dst + begin, end - begin, q);
+    // Outside the image Sobel sees the nearest edge pixel.
+    std::fill(dst, dst + begin, dst[begin]);
+    std::fill(dst + end, dst + input_cols, dst[end - 1]);
+  };
+
+  // ==================== PASSES: 12 BLURRED -> 10 GRADIENT -> 8 LABEL ROWS ====================
+  for (int r = 0; r < height; r += PASS_ROWS) {
+    // First pass: blur all 12 rows. Later passes: rows r+4 .. r+11 (rows r .. r+3 are reused).
+    const int first_new = r == 0 ? 0 : r + 4;
+    for (int j = first_new; j < r + SOBEL_ROWS + 2; ++j) blurred_row(j);
+
+    // Sobel: 12 blurred rows from row r -> 10 rows of M, Gx, Gy.
+    sobel_kernel(s.blur + r * SOBEL_IN_STRIDE, s.gradient, sobel_cols);
+
+    // NMS + threshold on the 8 interior rows. Gradient row 0 is the halo above the first label,
+    // and label column 0 is Sobel column 1.
+    const int16_t *magnitude = s.gradient + 1;
+    const int16_t *gx = magnitude + SOBEL_OUT_STRIDE + SOBEL_PLANE;
+    const int16_t *gy = gx + SOBEL_PLANE;
+    const int label_rows = std::min(PASS_ROWS, height - r);
+    // Full blocks write the label image directly. Partial blocks (right/bottom edge) go through
+    // s.labels and only the valid pixels are copied out.
+    const bool direct = width == nms_cols && label_rows == PASS_ROWS;
+    uint8_t *dest = direct ? out + size_t(y + r) * w + x : s.labels;
+    const int stride = direct ? w : nms_cols;
+    nms_labels_eight_rows(magnitude, SOBEL_OUT_STRIDE, gx, gy, SOBEL_OUT_STRIDE, dest, stride, nms_cols, low, high);
+    if (!direct)
+      for (int k = 0; k < label_rows; ++k) std::memcpy(out + size_t(y + r + k) * w + x, dest + size_t(k) * stride, width);
+  }
 }
 
-/// Write the tile's suppressed, weak and strong labels into out at image position (x, y).
-/// One worker runs Gaussian, Sobel and NMS with thresholding using its own scratch.
-/// Each full pass writes eight label rows. The next pass reuses four blurred rows.
-void filter_tile(const uint8_t *image, uint8_t *out, int w, int h, int x, int y,
-          int width, int height, int low, int high, Scratch &scratch) {
-    // Work backward from the label width to include the neighbors each stage reads.
-    const int nms_cols = (width + 63) / 64 * 64;                // NMS works in 64-column steps
-    const int sobel_cols = (nms_cols + 2 + 31) / 32 * 32;       // + NMS halo, in 32-column steps
-    const int input_cols = sobel_cols + 2;                      // + Sobel halo
-
-    // Each pass produces eight label rows.
-    for (int row_offset = 0; row_offset < height; row_offset += PASS_ROWS) {
-        // First pass: all 12 rows. Later passes: the 8 new rows (4 are shared with the pass before).
-        const int first_new = row_offset == 0 ? 0 : row_offset + 4;
-        const int new_count = row_offset == 0 ? SOBEL_ROWS + 2 : PASS_ROWS;
-        blur_avg_rows(image, w, h, x, y, first_new, new_count, input_cols, scratch);
-
-        sobel_kernel(scratch.blur + row_offset * SOBEL_IN_STRIDE, scratch.gradient, sobel_cols);
-        // Gradient row 0 is the halo above the first label; label column 0 is Sobel column 1.
-        // Classify every interior row in one pass: NMS and both thresholds write 0/1/2.
-        const int16_t *magnitude = scratch.gradient + 1;
-        const int16_t *gx = magnitude + SOBEL_OUT_STRIDE + SOBEL_PLANE;
-        const int16_t *gy = gx + SOBEL_PLANE;
-        const int label_rows = std::min(PASS_ROWS, height - row_offset);
-        // Full blocks write labels in place. For a partial block, copy only valid pixels from scratch.
-        const bool direct = width == nms_cols && label_rows == PASS_ROWS;
-        auto *label_output = direct ? out + size_t(y + row_offset) * w + x : scratch.labels;
-        const int stride = direct ? w : nms_cols;
-        nms_labels_eight_rows(magnitude, SOBEL_OUT_STRIDE, gx, gy, SOBEL_OUT_STRIDE,
-                              label_output, stride, nms_cols, low, high);
-        if (!direct)
-            for (int k = 0; k < label_rows; ++k)
-                std::memcpy(out + size_t(y + row_offset + k) * w + x, label_output + size_t(k) * stride, width);
-    }
-}
+// Rows [first, end) of slab s out of `slabs` equal slabs.
+inline int slab_begin(int s, int slabs, int h) { return int(int64_t(s) * h / slabs); }
 }  // namespace
 
-/// Turn one grayscale image into a label image and a final binary edge image.
-/// Supply separate input, label and edge buffers, each w * h bytes (w and h at least 5).
-/// strip is the tile width. Workers filter tiles, then track edges across horizontal strips.
-/// filter_ms measures through label-border clearing. track_ms measures the remaining time.
-void canny_avg_tiled(const uint8_t *image, uint8_t *labels, uint8_t *edges, int w, int h,
-                 int low, int high, int strip, double &filter_ms, double &track_ms) {
-    if (w < 5 || h < 5 || strip < 64 || strip > 320 || strip % 64 ||
-        low < 0 || high <= low || high > 32767) throw std::invalid_argument("Canny dimensions or thresholds");
-    double begin = omp_get_wtime();
-    int workers = std::min(h, omp_get_max_threads());
-    // Short slabs reduce imbalance on photos with nonuniform edge density.
-    const int slabs = workers == 1 ? 1 : std::min(workers * 2, std::max(1, h / 32));
-    std::vector<std::vector<size_t>> seams(slabs);
-    int active = 0;
-    // Leave a one-pixel frame around the output.
-    const int tiles_across = (w - 3) / strip + 1;
-    const int tiles_down = (h - 3) / TILE_ROWS + 1;
-    // One OpenMP team runs both phases. Each worker reuses its own scratch across tiles.
+// =====================================================================================
+// Whole frame.
+// =====================================================================================
+void canny_tiled(const uint8_t *image, uint8_t *labels, uint8_t *edges, int w, int h,
+                 int low, int high, double &filter_ms, double &track_ms) {
+  if (w < 5 || h < 5 || low < 0 || high <= low || high > 32767)
+    throw std::invalid_argument("canny_tiled: need w, h >= 5 and 0 <= low < high <= 32767");
+  const GaussQ15 q = gaussian_q15(1.0f);
+  const double start = omp_get_wtime();
+  const int workers = std::min(h, omp_get_max_threads());
+  // Two slabs per worker: edge density varies across a photo, smaller slabs balance better.
+  const int slabs = workers == 1 ? 1 : std::min(workers * 2, std::max(1, h / 32));
+  std::vector<std::vector<size_t>> seams(slabs);
+  int active = 0;
+  // Labels cover rows/columns 1 .. h-2 / w-2: the one-pixel image border stays 0.
+  const int tiles_across = (w - 3) / TILE_COLS + 1;
+  const int tiles_down = (h - 3) / TILE_ROWS + 1;
+
 #pragma omp parallel num_threads(workers)
-    {
-        static thread_local Scratch scratch;
+  {
+    // This worker's private buffers: allocated once by the worker itself (so the pages are
+    // first touched by, and placed near, the core that uses them) and kept for later frames.
+    static thread_local std::unique_ptr<Scratch> owned;
+    if (!owned) owned.reset(new Scratch);
+    Scratch &scratch = *owned;
 
-        // Static scheduling gives each worker a contiguous range of tile IDs.
-        // Interior writes are disjoint, so neighboring tiles need no lock.
+    // ==================== PHASE 1: FILTERS, ONE TILE AT A TIME ====================
+    // Static schedule: worker k takes a contiguous run of tile numbers (row-major), so its
+    // tiles are neighbours. Tiles write disjoint label rectangles: no locks.
 #pragma omp for schedule(static)
-        for (int i = 0; i < tiles_across * tiles_down; ++i) {
-            int tile_col = i % tiles_across;
-            int tile_row = i / tiles_across;
-            const int x = 1 + tile_col * strip;
-            const int y = 1 + tile_row * TILE_ROWS;
-            int width = std::min(strip, w - 1 - x), height = std::min(TILE_ROWS, h - 1 - y);
-            filter_tile(image, labels, w, h, x, y, width, height, low, high, scratch);
-        }
-        // The tile loop ends with a barrier. One worker now clears the outer border.
-#pragma omp master
-        {
-            std::fill_n(labels, w, 0);
-            std::fill_n(labels + size_t(h - 1) * w, w, 0);
-            for (int y = 1; y < h - 1; ++y) {
-                uint8_t *row = labels + size_t(y) * w;
-                row[0] = 0;
-                row[w - 1] = 0;
-            }
-            filter_ms = (omp_get_wtime() - begin) * 1000;
-        }
-        // Master has no implicit barrier: finish the border before any slab reads it.
-#pragma omp barrier
-
-        static thread_local std::vector<size_t> queue;
-        // Edge density varies by slab. Dynamic scheduling lets a free worker take the next slab.
-#pragma omp for schedule(dynamic, 1)
-        for (int s = 0; s < slabs; ++s) {
-            int first = int(int64_t(s) * h / slabs), end = int(int64_t(s + 1) * h / slabs);
-            hysteresis_slab(w, end-first, labels + size_t(first)*w, edges + size_t(first)*w, queue);
-        }
-        // All workers read stable seam rows, then flood only inside their own slab.
-        // Repeat when a path crosses another boundary, including a return crossing.
-        while (slabs > 1) {
-            // Reset once per round. OR across slabs tells every worker whether another flood is needed.
-#pragma omp single
-            active = 0;
-#pragma omp for reduction(|:active) schedule(static)
-            for (int s = 0; s < slabs; ++s) {
-                auto &seeds = seams[s];
-                seeds.clear();
-                int first = int(int64_t(s)*h/slabs), end = int(int64_t(s+1)*h/slabs);
-                for (int side = 0; side < 2; ++side) {
-                    int y = side ? end-1 : first, other = y + (side ? 1 : -1);
-                    if (other < 0 || other >= h) continue;
-                    hysteresis_collect_seams(w, labels + size_t(y)*w, edges + size_t(y)*w,
-                                              edges + size_t(other)*w, size_t(y)*w, seeds);
-                }
-                active |= !seeds.empty();
-            }
-            if (!active) break;
-#pragma omp for schedule(dynamic, 1)
-            for (int s = 0; s < slabs; ++s) {
-                auto &seeds = seams[s];
-                int first = int(int64_t(s)*h/slabs), end = int(int64_t(s+1)*h/slabs);
-                for (size_t p : seeds) edges[p] = 255;
-                for (size_t k = 0; k < seeds.size(); ++k) {
-                    size_t p = seeds[k];
-                    int y = int(p / w);
-                    for (int dy = std::max(-1, first-y); dy <= std::min(1, end-1-y); ++dy)
-                        for (int dx = -1; dx <= 1; ++dx) {
-                            size_t neighbor = p + std::ptrdiff_t(dy) * w + dx;
-                            if (labels[neighbor] == 1 && !edges[neighbor]) {
-                                edges[neighbor] = 255;
-                                seeds.push_back(neighbor);
-                            }
-                        }
-                }
-            }
-        }
+    for (int i = 0; i < tiles_across * tiles_down; ++i) {
+      const int x = 1 + (i % tiles_across) * TILE_COLS;
+      const int y = 1 + (i / tiles_across) * TILE_ROWS;
+      const int width = std::min(TILE_COLS, w - 1 - x), height = std::min(TILE_ROWS, h - 1 - y);
+      filter_tile(image, labels, w, h, x, y, width, height, q, low, high, scratch);
     }
-    track_ms = (omp_get_wtime() - begin) * 1000 - filter_ms;
+    // (implicit barrier) Every label now exists. One worker clears the outer border.
+#pragma omp master
+    {
+      std::fill_n(labels, w, 0);
+      std::fill_n(labels + size_t(h - 1) * w, w, 0);
+      for (int yy = 1; yy < h - 1; ++yy) labels[size_t(yy) * w] = labels[size_t(yy) * w + w - 1] = 0;
+      filter_ms = (omp_get_wtime() - start) * 1000;
+    }
+#pragma omp barrier   // master has no implicit barrier
+
+    // ==================== PHASE 2: HYSTERESIS PER SLAB ====================
+    // Dynamic schedule: a worker that finishes an easy slab takes the next one.
+    static thread_local std::vector<size_t> workspace;
+#pragma omp for schedule(dynamic, 1)
+    for (int s = 0; s < slabs; ++s) {
+      const int first = slab_begin(s, slabs, h), end = slab_begin(s + 1, slabs, h);
+      hysteresis_slab(w, end - first, labels + size_t(first) * w, edges + size_t(first) * w, workspace);
+    }
+
+    // ==================== PHASE 3: JOIN PATHS ACROSS SLAB SEAMS ====================
+    // Round: every slab reads the (now stable) edge rows next to its two seams and collects weak
+    // pixels that touch an edge on the other side, then floods from them inside its own slab.
+    // Repeat until a round finds nothing (a path may cross several seams, or come back).
+    while (slabs > 1) {
+#pragma omp single
+      active = 0;
+#pragma omp for reduction(| : active) schedule(static)
+      for (int s = 0; s < slabs; ++s) {
+        std::vector<size_t> &seeds = seams[s];
+        seeds.clear();
+        const int first = slab_begin(s, slabs, h), end = slab_begin(s + 1, slabs, h);
+        for (int side = 0; side < 2; ++side) {
+          const int yy = side ? end - 1 : first, other = yy + (side ? 1 : -1);
+          if (other < 0 || other >= h) continue;
+          hysteresis_collect_seams(w, labels + size_t(yy) * w, edges + size_t(yy) * w,
+                                   edges + size_t(other) * w, size_t(yy) * w, seeds);
+        }
+        active |= !seeds.empty();
+      }
+      if (!active) break;   // every worker sees the same reduced value
+#pragma omp for schedule(dynamic, 1)
+      for (int s = 0; s < slabs; ++s) {
+        std::vector<size_t> &seeds = seams[s];
+        const int first = slab_begin(s, slabs, h), end = slab_begin(s + 1, slabs, h);
+        for (size_t p : seeds) edges[p] = 255;
+        for (size_t k = 0; k < seeds.size(); ++k) {   // breadth-first, stays inside this slab
+          const size_t p = seeds[k];
+          const int yy = int(p / w);
+          for (int dy = std::max(-1, first - yy); dy <= std::min(1, end - 1 - yy); ++dy)
+            for (int dx = -1; dx <= 1; ++dx) {
+              const size_t n = p + std::ptrdiff_t(dy) * w + dx;
+              if (labels[n] == 1 && !edges[n]) { edges[n] = 255; seeds.push_back(n); }
+            }
+        }
+      }
+    }
+  }
+  track_ms = (omp_get_wtime() - start) * 1000 - filter_ms;
 }

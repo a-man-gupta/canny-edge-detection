@@ -1,36 +1,30 @@
 #pragma once
-#include "../kernels/gaussian/gaussian_kernel.hpp"
-
-// Each OpenMP worker filters its own tiles (up to 320 columns by 64 label rows).
-// In the default AVG build, Gaussian uses rounded byte averages over a 5x5 window.
-// It writes blurred pixels directly into the worker's 16-bit Sobel input buffer.
+// =====================================================================================
+// The fused, tiled, parallel Canny pipeline.
 //
-// One full-width production pass:
-//   Gaussian supplies 12 blurred rows -> Sobel produces 10 gradient rows
-//                                     -> NMS + threshold writes 8 label rows.
-// Slide down 8 rows, retain the last 4 blurred rows and compute the next 8.
-// Across the tile, 320 label columns need 322 gradient columns including neighbors.
-// Sobel rounds up to 352 (groups of 32), requiring 354 blurred columns.
-// AVG computes these in 32-column groups, with padding at image edges.
+// Phase 1 - filters (OpenMP static schedule over tiles):
+//   The image is cut into tiles of 64 label rows x 320 label columns. One worker runs all three
+//   filter stages on its tile and keeps every intermediate row in its own small buffers, so the
+//   intermediate images never go to memory. A tile is done in 8 passes of 8 label rows:
 //
-// Once all tiles finish, workers track edges in horizontal strips and propagate
-// connections across strip boundaries. GAUSS_Q15 selects the weighted comparison build.
+//       Gaussian  12 blurred rows   (5-row ring of horizontal rows -> vertical pass)
+//         -> Sobel  10 rows of M, Gx, Gy   (1 halo row above and below for NMS)
+//           -> NMS + double threshold  8 label rows, written straight into the label image
+//
+//   Working backwards: NMS compares each pixel with its neighbours, so 8 label rows need 10
+//   gradient rows; Sobel is 3x3, so 10 gradient rows need 12 blurred rows. The next pass moves
+//   down 8 rows; the bottom 4 blurred rows are already there, so only 8 new ones are blurred.
+//   Columns the same way: 320 labels (5 x 64 NMS steps) -> 322 gradient columns, rounded up to
+//   352 (11 x 32 Sobel steps) -> 354 blurred columns -> 358 image columns for the Gaussian.
+//
+// Phase 2 - hysteresis (OpenMP dynamic schedule over horizontal slabs, 2 per worker):
+//   each worker tracks edges inside its slab, then seam rounds join paths that cross slab
+//   borders, until no slab changes.
+// =====================================================================================
+#include <cstdint>
 
-// Active AVG pipeline used by make fusion.
-void canny_avg_tiled(const uint8_t *image, uint8_t *labels, uint8_t *edges, int w, int h,
-                     int low, int high, int strip, double &filter_ms, double &track_ms);
-
-// Comparison entry points are implemented in canny_tiled_old.cpp.
-// row: tiles in row-major order (production). morton: tiles in Z order.
-// staged: blur the whole image first, then run Sobel + NMS per tile (the partly fused version).
-enum class FusionMode { row, morton, staged };
-
-// Distinct contiguous image buffers. Writes NMS labels and the final edge image.
-// Dimensions >= 5, strip a multiple of 64 in [64, 320], 0 <= low < high <= 32767.
+// image, labels and edges are separate w*h buffers (w, h >= 5). labels receives the NMS labels
+// (0/1/2), edges the final edge map (0/255). 0 <= low < high <= 32767. filter_ms / track_ms
+// return the time of phase 1 and phase 2.
 void canny_tiled(const uint8_t *image, uint8_t *labels, uint8_t *edges, int w, int h,
-                 GaussQ15 q, int low, int high, int strip, double &filter_ms, double &track_ms,
-                 FusionMode mode = FusionMode::row, bool mask_seeds = false);
-
-// Filters a slab padded with four real image rows at each internal MPI boundary.
-void canny_slab_labels(const uint8_t *input, uint8_t *labels, int w, int padded_height,
-                       int first_owned, int owned_rows, GaussQ15 q, int low, int high);
+                 int low, int high, double &filter_ms, double &track_ms);

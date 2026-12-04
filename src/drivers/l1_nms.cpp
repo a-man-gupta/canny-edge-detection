@@ -1,4 +1,10 @@
-// Benchmark the production fused NMS + threshold loop against scalar byte labels.
+// L1 benchmark of the fused NMS + double threshold kernel, checked against scalar labels.
+//
+//   l1_nms.x [RUNS] [TRIALS]      env SIZE=width (multiple of 64, default 256)
+//
+// Work counted: 200 ALU vector instructions per 128 outputs = 25 lane-ops per pixel.
+// Peak: those 200 instructions need 232 port slots (each blend is 2 micro-ops) on ports 0/1/5,
+// so 3200 lane-ops / (232 / 3) cycles = 41.38 lane-ops per cycle.
 #include "l1_rows.hpp"
 #include "../kernels/nms/kernel_nms.hpp"
 #include <random>
@@ -24,8 +30,7 @@ int main(int argc, char **argv) {
     const int width = requested_width() ? requested_width() : 256;
     if (width % 64) { std::fputs("NMS width must be a multiple of 64\n", stderr); return 2; }
     const int s = width + 32;   // stride for magnitude, gradient and output rows
-    // Match the ten-row Sobel tile at the shared benchmark width.
-    const int rows = width == 256 ? 10 : 2;
+    const int rows = 10;   // a ten-row tile, like the Sobel benchmark
     const size_t mag_bytes = size_t(rows + 2) * s * sizeof(int16_t);
     const size_t grad_bytes = size_t(rows) * s * sizeof(int16_t);
     const auto page_round = [](size_t n) { return (n + 4095) / 4096 * 4096; };
@@ -38,12 +43,7 @@ int main(int argc, char **argv) {
     auto *gx = reinterpret_cast<int16_t*>(base + gx_offset);
     auto *gy = reinterpret_cast<int16_t*>(base + gy_offset);
     auto *out = reinterpret_cast<uint8_t*>(base + out_offset);
-    auto run_tile = [&](int low, int high) {
-        if (rows == 10)
-            nms_labels_ten_rows(mag, s, gx, gy, s, out, s, width, low, high);
-        else
-            nms_labels(mag, s, gx, gy, s, out, s, width, low, high);
-    };
+    auto run_tile = [&](int low, int high) { nms_labels_ten_rows(mag, s, gx, gy, s, out, s, width, low, high); };
 
     // ==================== CORRECTNESS ====================
     std::mt19937 rng(646);
@@ -54,7 +54,7 @@ int main(int argc, char **argv) {
             gx[i] = int(rng() % (2 * gmax + 1)) - gmax;
             gy[i] = int(rng() % (2 * gmax + 1)) - gmax;
         }
-        const int low = t % 2 ? 60 : 2, high = t % 2 ? 120 : 4;
+        const int low = t % 2 ? 60 : 2, high = t % 2 ? 120 : 4;   // pipeline thresholds and tiny ones
         std::memset(out, 0xa5, size_t(rows) * s);
         run_tile(low, high);
         for (int r = 0; r < rows; ++r)

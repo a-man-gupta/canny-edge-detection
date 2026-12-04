@@ -26,6 +26,12 @@
     SUB(twice, d, s); \
 } while (0)
 
+// One loop iteration = SOBEL_ROWS rows x 32 columns = two independent groups of 16 columns.
+// Why two groups: every instruction here has a 1-cycle latency (adds, subs, abs), and three can
+// start per cycle (ports 0, 1, 5). The two groups plus the next row's ROW() work give the
+// scheduler at least 3 ready instructions every cycle. A third group would need more than the
+// 16 ymm registers (each group keeps 4 values live: D_mid, E_prev, S_top, S_mid + 2 for the
+// next row) and the compiler would spill.
 void sobel_kernel(const uint16_t *input, int16_t *output, int width) {
     constexpr int groups = 2;
     for (const uint16_t *end = input + width; input != end; input += 16*groups, output += 16*groups) {
@@ -47,11 +53,7 @@ void sobel_kernel(const uint16_t *input, int16_t *output, int width) {
             ROW(input + 2 * SOBEL_IN_STRIDE + 16 * g, next_d[g], next_s[g]);
 
         // ==================== ONE OUTPUT ROW PER NEW INPUT ROW ====================
-#if SOBEL_ROWS == 10
 #pragma GCC unroll 10
-#else
-#pragma GCC unroll 8
-#endif
         for (int r = 0; r < SOBEL_ROWS; r++) {
 #pragma GCC unroll 2
             for (int g = 0; g < groups; g++) {

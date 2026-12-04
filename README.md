@@ -1,57 +1,69 @@
-# Canny edge detection on ECE024
+# Fused, tiled Canny edge detection on a Xeon CPU
 
-The optimized Canny pipeline reads an 8-bit grayscale image and returns an edge map. OpenMP workers run Gaussian blur, Sobel, non-maximum suppression (NMS) and double thresholding on local tiles. Hysteresis connects edges across the resulting labels.
+18-645 How to Write Fast Code, Team 11: Pranav Kumara, Aman Gupta, Krish Patel.
 
-From the checkout on ECE024, check the tiled output and then benchmark the pipeline:
+A Canny edge detector for 8-bit grayscale images. Gaussian blur, Sobel, non-maximum suppression (NMS) and the double threshold run together on small tiles with AVX2 integer kernels, so the intermediate images stay in the L1/L2 caches. OpenMP spreads the tiles over the cores. Hysteresis then tracks the edges in horizontal slabs and joins paths that cross slab borders.
 
-```sh
-make check-tiled && make report CORES=1,8,16 TRIALS=7
-```
+Every frame the program times is checked byte for byte against a plain scalar implementation of the same algorithm.
 
-The first target checks correctness on small images. The report measures native 1080p and 4K latency using each requested core count and shows scalar speedup. Its separate single-core L1 table reports useful integer ops/core cycle and percent of modeled peak. In this revision the standalone Gaussian benchmark uses AVX-512; the fused pipeline calls the AVX2 Gaussian row functions.
-See [driver options](src/drivers/README.md) for per-stage timing and revision comparisons.
+## Machine
 
+Built and measured on **ece024.ece.local.cmu.edu**:
 
-[Final 10-page report](docs/final/Canny-final.pdf) · [Plain-language walkthrough and reproduction commands](docs/final/WALKTHROUGH.md)
+- **CPU:** 2 x Intel Xeon Silver 4208 (Cascade Lake), 8 cores per socket, 2.1 GHz base.
+- **Cache:** 32 KB L1D and 1 MB L2 per core.
+- **Software:** GCC 8.5, OpenMP.
+
+Every kernel uses AVX2 only (no AVX-512).
 
 ## Build and run
 
-On ECE024, from this directory, run the following commands with GCC, GNU Make, OpenMP and binutils installed.
-
-```sh
-make fusion FUSION_IMAGE=noise        # generated image, scalar check and timing
-make fusion                          # uses canny-fusion-inputs/photo-1920.raw
-make pipeline-asm                    # refresh assembly/ from the final executable
-make sobel nms                       # hot production loops, width 128, actual core cycles
+```bash
+make            # builds everything into build/
+make check      # pipeline == scalar baseline on many sizes and patterns, plus the kernel checks
+make frame      # one 4K photo: baseline time, pipeline time, speedup (THREADS=16)
+make l1         # each kernel on L1-resident data, pinned to one core (CORE=10)
+make sweep      # all measurements in the report -> results/*.csv (about 10 minutes)
+make asm        # kernel disassembly -> build/*.S
 ```
 
-For your own image set FUSION_IMAGE, FUSION_WIDTH and FUSION_HEIGHT. Use headerless grayscale with one byte per pixel in row-major order. The driver reports filter, tracking and total milliseconds and prints **exact** when both labels and edges match the scalar reference.
+The sweep needs the extra image sizes. Generate them once from the 4K photo (needs numpy and Pillow, both installed on ece024):
 
-## Follow a pixel through the source
+```bash
+python3 scripts/make_inputs.py
+```
 
-[Browse the source folders](src/README.md).
+Run any size directly:
 
-| Stage | Active source | Work per block | Design and measurements |
-|---|---|---|---|
-| Gaussian | [gaussian_kernel.cpp](src/kernels/gaussian/gaussian_kernel.cpp) | Five taps in each direction | [Gaussian README](src/kernels/gaussian/README.md) |
-| Sobel | [kernel_sobel.cpp](src/kernels/sobel/kernel_sobel.cpp) | 10 rows × 16 columns | [Sobel README](src/kernels/sobel/README.md) |
-| NMS | [kernel_nms.cpp](src/kernels/nms/kernel_nms.cpp) | 2 rows × 64 columns | [NMS README](src/kernels/nms/README.md) |
-| Double threshold | Same NMS loop | One label per pixel | [Threshold README](src/kernels/threshold/README.md) |
-| Hysteresis | [hysteresis_kernel.cpp](src/kernels/hysteresis/hysteresis_kernel.cpp) | 32 byte lanes in the seed scan, then a queue | [Hysteresis README](src/kernels/hysteresis/README.md) |
-| Tiling and OpenMP | [canny_tiled.cpp](src/pipeline/canny_tiled.cpp) | Up to 64 rows × 320 columns per tile | [OpenMP README](src/pipeline/README.md) |
+```bash
+OMP_PLACES=cores OMP_PROC_BIND=close ./build/canny_frame.x 3840 2160 16 21 inputs/photo-3840x2160.raw
+```
 
-For the current `make fusion` run, start with `filter_tile` in [canny_tiled.cpp](src/pipeline/canny_tiled.cpp) to follow one tile, then read `canny_avg_tiled` to see how OpenMP divides the image. The [previous implementation](src/pipeline/canny_tiled_old.cpp) supports the comparison modes and per-stage profiling.
+The arguments are width, height, threads, trials, and either an input file or `noise`, `ramp` or `flat`. An optional last argument writes the edge map, as raw 0/255 bytes, to that file.
 
-## Hardware and peak throughput
+The program prints `RESULT ... baseline_ms=.. total_ms=.. speedup=.. exact`. It stops with `FAIL` if any label or edge differs from the baseline.
 
-ECE024 has two Xeon Silver 4208 sockets with eight physical cores each. Each core has 32 KiB of L1 data cache and 1 MiB of L2. A 256-bit YMM vector holds sixteen int16 values or 32 bytes. The arithmetic model has **three vector execution ports** (0, 1, 5). Each accepts one eligible micro-op per cycle. Instruction eligibility matters: three ports do not imply three multiplies or three shuffles per cycle. Two load ports and one store-data port provide separate bandwidth. Hysteresis also uses 512-bit ZMM instructions for label packing and even-height 256-column slabs, and 256-bit YMM logic for the odd-height specialization.
+## Code map
 
-For each standalone loop, count its work, assign instructions to eligible ports, and take the largest resource demand in cycles. Divide work by that cycle bound for modeled throughput. Divide the same work by measured core cycles for achieved throughput. The individual READMEs identify the benchmark variant and units.
+| File | What it does |
+|---|---|
+| `src/pipeline/canny_tiled.{hpp,cpp}` | The whole pipeline: tiles, the 12 → 10 → 8 row passes, per-worker buffers, OpenMP phases, slab seams |
+| `src/kernels/gaussian/` | 5x5 Gaussian as two 5-tap passes (horizontal with shifted loads, vertical over a 5-row ring), Q15 `vpmulhrsw` |
+| `src/kernels/sobel/` | 3x3 Sobel, 10 rows x 32 columns per iteration, values kept in registers while sliding down |
+| `src/kernels/nms/` | NMS + double threshold in one pass: direction by compares, one threshold per direction, 3 blends |
+| `src/kernels/hysteresis/` | Edge tracking on 1-bit-per-pixel masks (AVX2 pack/unpack), sweeps + queue, seam collection |
+| `src/reference/canny_reference.hpp` | Scalar baseline with the same integer math (the correctness oracle) |
+| `src/drivers/canny_frame.cpp` | Frame benchmark + correctness check |
+| `src/drivers/l1_*.cpp` | Kernel benchmarks on L1-resident data (cycles from the core-cycle counter) |
+| `scripts/` | Input generation, the measurement sweep, and the plots |
+| `results/` | The measured CSV files used in the report |
+| `report/` | The final report (PDF and LaTeX source) |
+| `archive/` | Earlier versions and experiments, kept for reference. None of it is built |
 
-## End-to-end latency
+## Settings
 
-![Latency of scalar, single-core optimized and 16-core optimized Canny at 1080p and 4K](benchmarks/fusion/audit/Canny-latency-by-size-bars.png)
+These are fixed, matching the report:
 
-The native 4K photo took **265.74 ms scalar**, **24.63 ms on one optimized core** and **2.735 ms on 16 cores**. These measurements exclude file I/O. The 1080p portrait and 4K Apollo photograph have different edge content.
-
-[Illustrated report and scaling plots](benchmarks/fusion/audit/Canny-performance.pdf) · [Raw trials](benchmarks/fusion/audit/final.log) · [Linked assembly](assembly/) · [Standalone driver guide](docs/standalone-sobel-nms.md). The standalone and earlier whole-image drivers have separate entry points and build targets.
+- **Gaussian:** sigma = 1.
+- **Thresholds:** low = 60, high = 120 on M = |Gx| + |Gy|.
+- **Tiles:** 64 x 320 label pixels.

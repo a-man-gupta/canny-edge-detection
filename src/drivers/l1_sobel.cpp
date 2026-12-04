@@ -1,4 +1,9 @@
-// Benchmark the production gradient and L1-magnitude object against scalar Sobel.
+// L1 benchmark of the Sobel kernel (10 rows, the pipeline build), checked against scalar Sobel.
+//
+//   l1_sobel.x [RUNS] [TRIALS]     env SIZE=width (multiple of 32, at most 384, default 256)
+//
+// Work counted: 109 ALU vector instructions per 16 columns x 10 rows (see kernel_sobel.hpp).
+// Peak: 3 ports (0, 1, 5) x 16 lanes = 48 lane-ops per cycle.
 #include "l1_rows.hpp"
 #include "../kernels/sobel/kernel_sobel.hpp"
 #include <random>
