@@ -27,7 +27,7 @@ make sweep      # all measurements in the report -> results/*.csv (about 10 minu
 make asm        # kernel disassembly -> build/*.S
 ```
 
-The sweep needs the extra image sizes. Generate them once from the 4K photo (needs numpy and Pillow, both installed on ece024):
+The sweep needs the extra image sizes. Generate them once from the 4K Earth photo (`inputs/earth-3840x2160.raw`, an Apollo image of the Earth) (needs numpy and Pillow, both installed on ece024):
 
 ```bash
 python3 scripts/make_inputs.py
@@ -36,7 +36,7 @@ python3 scripts/make_inputs.py
 Run any size directly:
 
 ```bash
-OMP_PLACES=cores OMP_PROC_BIND=close ./build/canny_frame.x 3840 2160 16 21 inputs/photo-3840x2160.raw
+OMP_PLACES=cores OMP_PROC_BIND=close ./build/canny_frame.x 3840 2160 16 21 inputs/earth-3840x2160.raw
 ```
 
 The arguments are width, height, threads, trials, and either an input file or `noise`, `ramp` or `flat`. An optional last argument writes the edge map, as raw 0/255 bytes, to that file.

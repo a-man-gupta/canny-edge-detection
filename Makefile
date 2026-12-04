@@ -62,13 +62,13 @@ $(B)/l1_hysteresis.x: src/drivers/l1_hysteresis.cpp $(B)/hysteresis.o $(B)/gauss
 	$(CXX) $(COMMON) $< $(B)/hysteresis.o $(B)/gaussian.o -o $@
 
 # ---------- runs ----------
-INPUT_4K = inputs/photo-3840x2160.raw
+INPUT_4K = inputs/earth-3840x2160.raw
 
 check: all
 	@set -e; for dims in '5 5' '17 9' '67 17' '137 131' '321 67' '385 257' '640 480' '3840 177'; do \
 	  for image in flat ramp noise; do BASELINE_TRIALS=1 ./$(B)/canny_frame.x $$dims 4 2 $$image | grep RESULT; done; \
 	done
-	BASELINE_TRIALS=1 ./$(B)/canny_frame.x 1920 1080 8 2 inputs/photo-1920x1080.raw | grep RESULT
+	BASELINE_TRIALS=1 ./$(B)/canny_frame.x 3840 2160 8 2 $(INPUT_4K) | grep RESULT
 	CHECK_ONLY=1 ./$(B)/l1_gaussian.x
 	CHECK_ONLY=1 ./$(B)/l1_sobel.x
 	CHECK_ONLY=1 ./$(B)/l1_nms.x
