@@ -26,7 +26,7 @@ static_assert(TILE_COLS % 64 == 0 && (TILE_COLS + 2 + 31) / 32 * 32 <= SOBEL_MAX
 // Allocated once per OpenMP worker (thread_local) and reused for every tile it runs, so no
 // two cores ever write the same buffer.
 //
-//   gaussian  temp row (384 int16) + 5-row ring of horizontal rows (pitch 416 int16)  ~ 4.9 KB
+//   gaussian  expanded input row + eight horizontal rows; each four-row batch reuses its four predecessors
 //   blur      68 blurred rows x 480 uint16 (Sobel's input for the whole tile)       = 65,280 B
 //             Pass p uses rows 8p .. 8p+11, so the 4 rows shared by two passes are never copied.
 //   gradient  M, Gx, Gy planes, 10 rows x 480 int16 each                            = 28,800 B
@@ -39,6 +39,7 @@ struct Scratch {
   alignas(64) uint16_t blur[BLUR_ROWS * SOBEL_IN_STRIDE]{};
   alignas(64) int16_t gradient[3 * SOBEL_PLANE]{};
   alignas(64) uint8_t labels[PASS_ROWS * SOBEL_MAX_WIDTH]{};
+  GaussianBand band;
   ~Scratch() { gaussian_work_destroy(gaussian); }
 };
 
@@ -74,10 +75,11 @@ void filter_tile(const uint8_t *image, uint8_t *out, int w, int h, int x, int y,
   const int offset = x - 2 - left;
   const int begin = std::max(0, -offset), end = std::min(input_cols, gauss_cols - offset);
 
-  // ==================== GAUSSIAN: 5-ROW RING ====================
-  // Ring row i holds the horizontal pass of image row reflect(first + i), in slot i % 5.
+  // ==================== GAUSSIAN: HORIZONTAL ROW RING ====================
+  // Ring row i holds the horizontal pass of image row reflect(first + i), in slot i % slots.
   GaussianWork *work = s.gaussian;
   const int first = std::clamp(y - 2, 0, h - 1) - 2;
+  constexpr int slots = GAUSS_BATCH + 4;
   int latest = -1;   // newest ring row computed so far
   auto image_row = [&](int i) { return image + size_t(reflect(first + i, h)) * w + left; };
   for (int i = 0; i < PREFETCH_ROWS; ++i) prefetch(image_row(i), gauss_cols);
@@ -90,25 +92,65 @@ void filter_tile(const uint8_t *image, uint8_t *out, int w, int h, int x, int y,
     const int last = row + 2 - first;
     while (latest < last) {
       ++latest;
-      int16_t *temp = gaussian_scratch(work);
-      gaussian_expand_row(image_row(latest), temp, gauss_cols);                   // uint8 -> Q6 int16
-      gaussian_horiz_row(temp, gaussian_ring_row(work, latest % 5), gauss_cols, q);   // -> ring slot
+      gaussian_horizontal_crop(work, image_row(latest), gauss_cols, offset + begin, end - begin,
+                               gaussian_ring_row(work, latest % slots), q);
       prefetch(image_row(latest + PREFETCH_ROWS), gauss_cols);
     }
     // Vertical pass over ring rows (row - 2 .. row + 2), written straight into Sobel's input.
     const int16_t *rows[5];
-    for (int i = 0; i < 5; ++i) rows[i] = gaussian_ring_row(work, (last - 4 + i) % 5) + offset + begin;
-    gaussian_vert_row_u16(rows, dst + begin, end - begin, q);
+    for (int i = 0; i < 5; ++i) rows[i] = gaussian_ring_row(work, (last - 4 + i) % slots);
+    gaussian_vert_normalized_u16(rows, dst + begin, end - begin, q);
     // Outside the image Sobel sees the nearest edge pixel.
     std::fill(dst, dst + begin, dst[begin]);
     std::fill(dst + end, dst + input_cols, dst[end - 1]);
   };
 
   // ==================== PASSES: 12 BLURRED -> 10 GRADIENT -> 8 LABEL ROWS ====================
+  // Interior tiles consume consecutive image rows. Border tiles use the reflected-row path below.
+  const int passes = (height + PASS_ROWS - 1) / PASS_ROWS;
+  const bool use_band = gauss_cols == 368 && offset == 2 && input_cols == 354 &&
+                        y >= 4 && y + passes * PASS_ROWS + 4 <= h && SOBEL_IN_STRIDE == 480;
+  if (use_band) {
+    for (int i = 0; i < 4; ++i)
+      gaussian_horizontal_crop(work, image_row(i), 368, 2, 354,
+                               s.band.history + i * GaussianBand::history_pitch, q);
+    latest = 3;
+  }
   for (int r = 0; r < height; r += PASS_ROWS) {
     // First pass: blur all 12 rows. Later passes: rows r+4 .. r+11 (rows r .. r+3 are reused).
     const int first_new = r == 0 ? 0 : r + 4;
-    for (int j = first_new; j < r + SOBEL_ROWS + 2; ++j) blurred_row(j);
+    int j = first_new;
+    const int limit = r + SOBEL_ROWS + 2;
+    if (use_band) {
+      const int count = limit - j, top = first + latest + 1;
+      const uint8_t* src[12];
+      const uint8_t* head = image + size_t(top) * w + left;
+      for (int i = 0; i < count; ++i) src[i] = head + size_t(i) * w;
+      if (top + count + PASS_ROWS <= h)
+        for (int i = 0; i < PASS_ROWS; ++i) prefetch(head + size_t(count + i) * w, gauss_cols);
+      gaussian_band_rows(s.band, src, count, s.blur + j * SOBEL_IN_STRIDE, q);
+      latest += count;
+      j = limit;
+    }
+    while (j < limit) {
+      const int row = y - 2 + j;
+      if (end - begin != 354 || begin != 0 || end != input_cols ||
+          j + GAUSS_BATCH > limit || row < 0 || row + GAUSS_BATCH > h) {
+        blurred_row(j++);
+        continue;
+      }
+      const int last = row + GAUSS_BATCH - 1 + 2 - first;
+      while (latest < last) {
+        ++latest;
+        gaussian_horizontal_crop(work, image_row(latest), gauss_cols, offset, input_cols,
+                                 gaussian_ring_row(work, latest % slots), q);
+        prefetch(image_row(latest + PREFETCH_ROWS), gauss_cols);
+      }
+      const int16_t* rows[slots];
+      for (int k = 0; k < slots; ++k) rows[k] = gaussian_ring_row(work, (last - slots + 1 + k) % slots);
+      gaussian_vertical_block(rows, s.blur + j * SOBEL_IN_STRIDE, SOBEL_IN_STRIDE, q);
+      j += GAUSS_BATCH;
+    }
 
     // Sobel: 12 blurred rows from row r -> 10 rows of M, Gx, Gy.
     sobel_kernel(s.blur + r * SOBEL_IN_STRIDE, s.gradient, sobel_cols);

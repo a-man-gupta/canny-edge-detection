@@ -1,16 +1,20 @@
 // Standalone L1 timing of one Sobel pass worth of Gaussian work (8 new blurred rows of a 320-column tile),
 // current Q15 ring (expand + horiz + vert_u16 per row) vs the vpavgb kernel. Core cycles from perf.
 //   usage: gaussian_avg_bench.x [calls per trial] [trials] [both|q15|avg]   (one kernel alone: for perf stat)
-#include "../kernels/gaussian/gaussian_kernel.hpp"
+#include "../../../src/kernels/gaussian/gaussian_kernel.hpp"
 #include "../kernels/gaussian/gaussian_avg.hpp"
-#include "../common/perf_counter.hpp"
+#include "../perf_counter.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
 
-constexpr int ROWS = 8;            // new blurred rows per Sobel pass
+#ifndef AVG_BENCH_ROWS
+#define AVG_BENCH_ROWS 8
+#endif
+constexpr int ROWS = AVG_BENCH_ROWS;
+static_assert(ROWS == 8 || ROWS == 12, "expected an interior tile pass");            // new blurred rows per Sobel pass
 constexpr int NEED = 354;          // Sobel input columns per row (useful output)
 constexpr int Q15_COLS = 368;      // what the pipeline asks the Q15 kernel for: ceil16(358)
 constexpr int AVG_COLS = 384;      // what it asks the vpavgb kernel for: ceil32(354)
@@ -43,6 +47,14 @@ int main(int argc, char** argv) {
   const uint8_t* rows[ROWS + 4];
   for (int r = 0; r < ROWS + 4; ++r) rows[r] = img[r];
   auto avg_pass = [&](int) { gaussian_avg_kernel(rows, ROWS, out, AVG_COLS); };
+
+  // The first valid output is centered two rows and two columns inside the input.
+  avg_pass(0);
+  std::vector<uint8_t> expected((ROWS + 4) * 512);
+  gaussian_avg_ref(512, ROWS + 4, img[0], expected.data());
+  for (int y = 0; y < ROWS; ++y)
+    for (int x = 0; x < NEED; ++x)
+      if (out[y * STRIDE + x] != expected[(y + 2) * 512 + x + 2]) return 1;
 
   auto time = [&](const char* name, auto&& pass) {
     for (int i = 0; i < calls / 10; ++i) pass(i);                    // warm up

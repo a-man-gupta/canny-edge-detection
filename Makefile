@@ -94,3 +94,10 @@ asm: $(OBJ) $(B)/pipeline.o
 
 clean:
 	rm -rf $(B)
+
+# Optional comparison with the archived AVX2 byte-average filter at real tile dimensions.
+$(B)/gaussian_avg.o: archive/src/kernels/gaussian/gaussian_avg.cpp archive/src/kernels/gaussian/gaussian_avg.hpp Makefile | $(B)
+	$(CXX) $(KERNEL) -c $< -o $@
+
+$(B)/l1_gaussian_avg_%.x: archive/src/drivers/gaussian_avg_bench.cpp $(B)/gaussian_avg.o $(B)/gaussian.o archive/src/perf_counter.hpp
+	$(CXX) $(COMMON) -DAVG_BENCH_ROWS=$* $< $(B)/gaussian_avg.o $(B)/gaussian.o -o $@

@@ -57,7 +57,7 @@ GaussQ15 gaussian_q15(float sigma) {
 struct GaussianWork {
   size_t pitch;          // distance between ring rows, in int16 elements
   int16_t* scratch_mem;  // temp (expanded) row
-  int16_t* ring_mem;     // 5 ring rows (8 slots allocated)
+  int16_t* ring_mem;     // four history rows plus a batch of new rows
 };
 
 static void* aligned_zero(size_t bytes) {
@@ -75,7 +75,7 @@ GaussianWork* gaussian_work_create(int max_width) {
   k->pitch = rounded + 32;
   while ((k->pitch * 2) % 1024 == 0) k->pitch += 32;
   k->scratch_mem = (int16_t*)aligned_zero((rounded + 96) * sizeof(int16_t));
-  k->ring_mem = (int16_t*)aligned_zero(8 * k->pitch * sizeof(int16_t));
+  k->ring_mem = (int16_t*)aligned_zero((4 + GAUSS_BATCH) * k->pitch * sizeof(int16_t));
   return k;
 }
 
@@ -164,11 +164,17 @@ void gaussian_horiz_row(const int16_t* s, int16_t* h, int w, const GaussQ15& q) 
 // (Y + 32) >> 6 equals vpmulhrsw(Y, 512) for Y >= 0: one multiply instead of an add and a shift.
 // min/max clamps to [0, 255] (needed only for rounding at the very top of the range).
 // =====================================================================================
+template<bool normalized>
 static inline __m256i finish(__m256i y, __m256i k512, __m256i lo, __m256i hi) {
-  return _mm256_min_epi16(_mm256_max_epi16(_mm256_mulhrs_epi16(y, k512), lo), hi);
+  const __m256i rounded = MUL_Q15(y, k512);
+  // With normalized nonnegative weights each pass adds at most 1.5 Q6
+  // units of rounding error. Even 255*64 + 3 rounds back to 255.
+  if constexpr (normalized) return rounded;
+  return _mm256_min_epi16(_mm256_max_epi16(rounded, lo), hi);
 }
 
-void gaussian_vert_row_u16(const int16_t* const r[5], uint16_t* out, int w, const GaussQ15& q) {
+template<bool normalized>
+static inline __attribute__((always_inline)) void vertical_row(const int16_t* const r[5], uint16_t* out, int w, const GaussQ15& q) {
   const __m256i c0 = _mm256_set1_epi16(q.c0), c1 = _mm256_set1_epi16(q.c1), c2 = _mm256_set1_epi16(q.c2);
   const __m256i k512 = _mm256_set1_epi16(512), lo = _mm256_setzero_si256(), hi = _mm256_set1_epi16(255);
   const int vectors = (w + 15) >> 4;
@@ -179,17 +185,105 @@ void gaussian_vert_row_u16(const int16_t* const r[5], uint16_t* out, int w, cons
     const __m256i y1 = VERTICAL(r, x + 16);
     const __m256i y2 = VERTICAL(r, x + 32);
     const __m256i y3 = VERTICAL(r, x + 48);
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + x), finish(y0, k512, lo, hi));
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + x + 16), finish(y1, k512, lo, hi));
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + x + 32), finish(y2, k512, lo, hi));
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + x + 48), finish(y3, k512, lo, hi));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + x), finish<normalized>(y0, k512, lo, hi));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + x + 16), finish<normalized>(y1, k512, lo, hi));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + x + 32), finish<normalized>(y2, k512, lo, hi));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + x + 48), finish<normalized>(y3, k512, lo, hi));
   }
   for (; v < vectors; ++v) {   // 0 to 3 vectors left
     const int x = 16 * v;
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + x), finish(VERTICAL(r, x), k512, lo, hi));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + x), finish<normalized>(VERTICAL(r, x), k512, lo, hi));
   }
+}
+
+void gaussian_vert_row_u16(const int16_t* const r[5], uint16_t* out, int w, const GaussQ15& q) {
+  vertical_row<false>(r, out, w, q);
+}
+
+void gaussian_vert_normalized_u16(const int16_t* const r[5], uint16_t* out, int w, const GaussQ15& q) {
+  if (w == 354) vertical_row<true>(r, out, 354, q);
+  else vertical_row<true>(r, out, w, q);
 }
 
 #undef HORIZONTAL
 #undef VERTICAL
 #undef KEEP
+
+void gaussian_horizontal_crop(GaussianWork* work, const uint8_t* input, int width, int first, int count, int16_t* dst, const GaussQ15& q) {
+
+  if (width == 368 && first == 2 && count == 354) {
+    gaussian_expand_row(input, gaussian_scratch(work), 368);
+    gaussian_horiz_row(gaussian_scratch(work) + 2, dst, 354, q);
+    return;
+  }
+  int16_t* tmp = gaussian_scratch(work);
+  gaussian_expand_row(input, tmp, width);
+  gaussian_horiz_row(tmp + first, dst, count, q);
+}
+
+// The blur output and the horizontal row ring occupy separate allocations.
+void gaussian_vertical_block(const int16_t* const* rows, uint16_t* __restrict__ dst, int stride, const GaussQ15& q) {
+  const __m256i c0 = _mm256_set1_epi16(q.c0), c1 = _mm256_set1_epi16(q.c1), c2 = _mm256_set1_epi16(q.c2);
+  const __m256i rounding = _mm256_set1_epi16(512);
+  for (int x = 0; x < 368; x += 16) {
+    __m256i a = LOAD(rows[0] + x), b = LOAD(rows[1] + x);
+    __m256i c = LOAD(rows[2] + x), d = LOAD(rows[3] + x);
+    #pragma GCC unroll 8
+    for (int y = 0; y < GAUSS_BATCH; ++y) {
+      const __m256i e = LOAD(rows[y+4] + x);
+      const __m256i center = MUL_Q15(c, c0);
+      const __m256i inner = MUL_Q15(ADD(b, d), c1);
+      const __m256i outer = MUL_Q15(ADD(a, e), c2);
+      const __m256i sum = ADD(ADD(outer, inner), center);
+      _mm256_storeu_si256((__m256i*)(dst + y*stride + x), MUL_Q15(sum, rounding));
+      a = b; b = c; c = d; d = e;
+    }
+  }
+}
+
+template<int Rows>
+static void filter_band(const uint8_t* const* input, int16_t* __restrict__ history,
+                        int16_t* __restrict__ expanded, uint16_t* __restrict__ dst, const GaussQ15& q) {
+  constexpr int strip = GaussianBand::width, pitch = GaussianBand::pitch;
+  constexpr int row_pitch = GaussianBand::history_pitch;
+  const __m256i c0 = _mm256_set1_epi16(q.c0), c1 = _mm256_set1_epi16(q.c1);
+  const __m256i c2 = _mm256_set1_epi16(q.c2), round = _mm256_set1_epi16(512);
+  for (int left = 0; left < 368; left += strip) {
+    const int width = 368 - left < strip ? 368 - left : strip;
+    for (int r = 0; r < Rows; ++r) {
+      int16_t* t = expanded + r * pitch;
+      const uint8_t* src = input[r] + left;
+      for (int x = 0; x < width; x += 16)
+        _mm256_store_si256((__m256i*)(t + x), widen_q6(_mm_loadu_si128((const __m128i*)(src + x))));
+      // Four overlapping samples bridge adjacent strips. On the last strip only padding uses them.
+      if (left + width < 368) {
+        uint32_t tail;
+        memcpy(&tail, src + width, sizeof(tail));
+        _mm_storel_epi64((__m128i*)(t + width), _mm256_castsi256_si128(widen_q6(_mm_cvtsi32_si128(tail))));
+      }
+    }
+    for (int x = 0; x < width; x += 16) {
+      int16_t* hrow = history + left + x;
+      auto a = LOAD(hrow), b = LOAD(hrow + row_pitch);
+      auto c = LOAD(hrow + 2 * row_pitch), d = LOAD(hrow + 3 * row_pitch);
+      #pragma GCC unroll 12
+      for (int r = 0; r < Rows; ++r) {
+        const int16_t* t = expanded + r * pitch + x;
+        const auto h = gaussian_5tap(t, t+1, t+2, t+3, t+4, c0, c1, c2);
+        if (r >= Rows - 4)
+          _mm256_store_si256((__m256i*)(hrow + (r - (Rows - 4)) * row_pitch), h);
+        const auto inner = MUL_Q15(ADD(b, d), c1), outer = MUL_Q15(ADD(a, h), c2);
+        const auto v = ADD(MUL_Q15(c, c0), ADD(inner, outer));
+        _mm256_store_si256((__m256i*)(dst + r * 480 + left + x), MUL_Q15(v, round));
+        a = b; b = c; c = d; d = h;
+      }
+    }
+  }
+}
+
+void gaussian_band_rows(GaussianBand& band, const uint8_t* const* input, int rows,
+                        uint16_t* dst, const GaussQ15& q) {
+  if (rows == 12) filter_band<12>(input, band.history, band.expanded, dst, q);
+  else if (rows == 8) filter_band<8>(input, band.history, band.expanded, dst, q);
+  else abort();
+}

@@ -6,6 +6,31 @@ A Canny edge detector for 8-bit grayscale images. Gaussian blur, Sobel, non-maxi
 
 Every frame the program times is checked byte for byte against a plain scalar implementation of the same algorithm.
 
+## Gaussian results on the production tile
+
+Each interior tile produces 320 × 64 label pixels. The first pass produces 12 blurred rows. Each of the next seven passes reuses four blurred rows and produces eight new ones. Sobel consumes 354 columns per row. The weighted kernel uses aligned scratch bands and carries four rows of horizontal results between passes.
+
+| Kernel | New blur rows | Cycles per valid pixel | Operations per core cycle | Percent of kernel peak |
+|---|---:|---:|---:|---:|
+| Weighted Q15 (production) | 12 | 0.615 | 22.75 | 47.4% |
+| Weighted Q15 (production) | 8 | 0.616 | 22.74 | 47.4% |
+| Byte-average binomial (experiment) | 12 | 0.355 | 45.89 | 71.7% |
+| Byte-average binomial (experiment) | 8 | 0.389 | 46.01 | 71.9% |
+
+These warm-kernel measurements use ECE024 core 8. Each entry is the median of three rounds, with nine trials of 60,000 calls per round. Cycles per valid pixel compares the same 354 useful columns. The Q15 rate counts 14 useful integer operations per valid pixel against a peak of 48 per cycle. The AVG rate counts executed byte averages, including setup and padded lanes, against a peak of 64 per cycle. AVG uses different weights and rounding. Both benchmarks check their own scalar reference. The project correctness suite also checked production labels and edges on 25 frames, including the 4K photo. [Per-round results](results/gaussian-tile-passes.csv)
+
+To reproduce on ECE024:
+
+```bash
+make build/l1_gaussian.x build/l1_gaussian_avg_8.x build/l1_gaussian_avg_12.x
+for rows in 12 8; do
+  taskset -c 8 build/l1_gaussian.x 60000 9 "$rows"
+  taskset -c 8 "build/l1_gaussian_avg_${rows}.x" 60000 9 avg
+done
+```
+
+The report and its original sweep CSVs describe the earlier kernel revision. The table above covers the current Gaussian implementation.
+
 ## Machine
 
 Built and measured on **ece024.ece.local.cmu.edu**:
@@ -48,7 +73,7 @@ The program prints `RESULT ... baseline_ms=.. total_ms=.. speedup=.. exact`. It 
 | File | What it does |
 |---|---|
 | `src/pipeline/canny_tiled.{hpp,cpp}` | The whole pipeline: tiles, the 12 → 10 → 8 row passes, per-worker buffers, OpenMP phases, slab seams |
-| `src/kernels/gaussian/` | 5x5 Gaussian as two 5-tap passes (horizontal with shifted loads, vertical over a 5-row ring), Q15 `vpmulhrsw` |
+| `src/kernels/gaussian/` | 5x5 Gaussian as two 5-tap passes (horizontal with shifted loads, vertical with four rows of history), Q15 `vpmulhrsw` |
 | `src/kernels/sobel/` | 3x3 Sobel, 10 rows x 32 columns per iteration, values kept in registers while sliding down |
 | `src/kernels/nms/` | NMS + double threshold in one pass: direction by compares, one threshold per direction, 3 blends |
 | `src/kernels/hysteresis/` | Edge tracking on 1-bit-per-pixel masks (AVX2 pack/unpack), sweeps + queue, seam collection |
@@ -56,9 +81,9 @@ The program prints `RESULT ... baseline_ms=.. total_ms=.. speedup=.. exact`. It 
 | `src/drivers/canny_frame.cpp` | Frame benchmark + correctness check |
 | `src/drivers/l1_*.cpp` | Kernel benchmarks on L1-resident data (cycles from the core-cycle counter) |
 | `scripts/` | Input generation, the measurement sweep, and the plots |
-| `results/` | The measured CSV files used in the report |
+| `results/` | Report measurements and the subsequent Gaussian tile-pass measurements |
 | `report/` | The final report (PDF and LaTeX source) |
-| `archive/` | Earlier versions and experiments, kept for reference. None of it is built. It is in the git repository (branch `final`) but not in the submission zip |
+| `archive/` | Earlier versions and experiments. The optional AVG benchmark builds the archived byte-average filter. It is in the git repository (branch `final`) but not in the submission zip |
 
 ## Settings
 
