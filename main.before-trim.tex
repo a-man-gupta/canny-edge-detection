@@ -1,0 +1,755 @@
+% Final report, Team 11, 18-645. Compile with: latexmk -pdf main.tex
+% All measured values come from the origin/final branch (results/*.csv, report/numbers.txt) unless a
+% figure or table says otherwise. Each chart lists its source next to its data.
+\documentclass[10pt,conference,letterpaper]{IEEEtran}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{url}
+\usepackage{cite}
+\usepackage{array}
+\usepackage{tikz}
+\usetikzlibrary{positioning,fit,calc,arrows.meta,decorations.pathreplacing}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.17}
+
+\definecolor{cblue}{HTML}{2F6FDE}
+\definecolor{cgreen}{HTML}{2A9D63}
+\definecolor{cpurple}{HTML}{7B4FD0}
+\definecolor{corange}{HTML}{D9822B}
+\definecolor{cgray}{HTML}{6B7280}
+\definecolor{cred}{HTML}{C0392B}
+
+\pgfplotsset{
+  every axis/.append style={font=\scriptsize, tick label style={font=\tiny}, label style={font=\scriptsize},
+    legend style={font=\tiny, draw=none, fill=none}, title style={font=\scriptsize, align=left},
+    axis line style={cgray}, tick style={cgray}, major grid style={gray!20}},
+  rectlegend/.style={legend image code/.code={\draw[##1] (0cm,-0.08cm) rectangle (0.25cm,0.1cm);}},
+}
+
+\lstset{basicstyle=\ttfamily\scriptsize, columns=fullflexible, keepspaces=true, frame=single,
+        framerule=0.3pt, rulecolor=\color{gray}, xleftmargin=2pt, xrightmargin=2pt,
+        commentstyle=\color{gray}, morecomment=[l]{//}, aboveskip=4pt, belowskip=4pt}
+\newcommand{\Q}[1]{\noindent\textbf{#1}\ }
+\setlength{\tabcolsep}{4pt}
+
+\begin{document}
+
+\title{Fused, Tiled Canny Edge Detection\\with AVX2 on a Xeon CPU}
+
+\author{\IEEEauthorblockN{Pranav Kumara, Aman Gupta, Krish Patel}
+\IEEEauthorblockA{Team 11, 18-645 How to Write Fast Code, Carnegie Mellon University}}
+
+\maketitle
+
+\begin{abstract}
+Canny edge detection runs three filters over an image (Gaussian blur, Sobel gradient, and non-maximum suppression with a double threshold) and then follows weak edges to strong ones. We built an exact AVX2 integer version for the ECE024 machine, a two-socket Xeon Silver 4208. Each kernel was designed from its functional units: we identify the independent operation, the unit that limits it, and how many independent operations keep that unit busy. On one core with data in L1, Sobel reaches 40.6 of 48 int16 operations per cycle (85\%) and NMS with thresholding reaches 34.1 of 41.4 (82\%). The Gaussian reaches 14.3 of 48 (30\%), and hardware counters show that instruction issue, not its multiplies, limits it. The three filters run fused on 64$\times$320 tiles, so every intermediate row stays in per-worker buffers of about 100~KB. In an earlier build, fusing the filters cut an 8-worker 4K frame from 14.97~ms to 4.57~ms. OpenMP gives tiles to cores statically and hysteresis slabs dynamically. On a 4K photo of the Earth, the final build takes 2.58~ms per frame on 16 cores and 18.8~ms on one core, against 267.5~ms for a scalar baseline: 104$\times$ and 14.3$\times$. All 2,640 measured frames match the baseline bit for bit.
+\end{abstract}
+
+% =====================================================================================
+\section{Introduction}
+
+An edge detector should mark thin, connected outlines where the brightness changes and ignore noise. Canny's method~\cite{canny} does this in five steps. A Gaussian blur removes noise. Sobel filters estimate the gradient $(G_x, G_y)$ and its strength $M$ at every pixel. Non-maximum suppression (NMS) keeps only the pixels on the ridge of each edge. A double threshold labels each kept pixel as weak or strong. Hysteresis keeps a weak pixel only if a chain of weak pixels connects it to a strong one.
+
+The first four steps are stencils: each output needs only a small neighborhood, and outputs are independent. That suits SIMD within a core and tiles across cores. Hysteresis is different, because one edge can run across the whole image. Run as separate passes, the stencils also move a lot of data: at 4K each pass reads and writes a full image, and the int16 gradient planes alone are 50~MB. Our central idea is to fuse the three filter kernels per tile so that their intermediate rows never leave the core's caches.
+
+Our goal was a fast and exact implementation for 8-bit grayscale photos from 360p to 8K on one ECE024 node. Every frame we time must match a scalar version of the same algorithm exactly. The contributions are:
+\begin{itemize}
+\item Four AVX2 integer kernels. Each is designed from its functional-unit bound, and the bound is checked with hardware counters (Section~\ref{sec:kernels}).
+\item A fused tile pipeline: 12 blurred rows $\rightarrow$ 10 gradient rows $\rightarrow$ 8 label rows per pass, with buffers laid out so that each step's working set fits L1 (Section~\ref{sec:fusion}).
+\item A two-phase OpenMP schedule: static tiles for the filters, and dynamic slabs plus seam joining for hysteresis (Section~\ref{sec:parallel}).
+\end{itemize}
+Fig.~\ref{fig:pipeline} shows the whole pipeline.
+
+% ---------------------------------------------------------------- pipeline diagram
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[font=\scriptsize, >={Stealth[length=4pt]}, node distance=2.6mm,
+  stage/.style={draw, rounded corners=2pt, fill=cblue!12, align=center, minimum height=9mm, text width=13.5mm, inner sep=1.5pt},
+  track/.style={stage, fill=corange!18},
+  data/.style={draw=cgray, fill=gray!8, align=center, minimum height=9mm, text width=13mm, inner sep=1.5pt}]
+\node[data] (img) {image\\uint8, $W{\times}H$};
+\node[stage, right=of img] (g) {Gaussian\\H pass $\to$\\5-row ring $\to$ V};
+\node[data, right=of g] (b) {blurred rows\\$68{\times}480$\\uint16};
+\node[stage, right=of b] (s) {Sobel\\$10{\times}32$\\per step};
+\node[data, right=of s] (gr) {$M, G_x, G_y$\\$3{\times}10{\times}480$\\int16};
+\node[stage, right=of gr] (n) {NMS +\\double\\threshold};
+\node[data, right=of n, xshift=1mm] (lab) {labels 0/1/2\\full frame\\uint8};
+\node[track, right=of lab, xshift=3mm] (h) {bit-mask\\hysteresis\\per slab};
+\node[track, right=of h] (sm) {seam\\rounds until\\no change};
+\node[data, right=of sm] (e) {edges\\0/255\\uint8};
+\foreach \a/\b in {img/g, g/b, b/s, s/gr, gr/n, n/lab, lab/h, h/sm, sm/e} \draw[->] (\a) -- (\b);
+\node[draw=cblue, dashed, rounded corners=3pt, fit=(g)(n), inner sep=2mm] (p1) {};
+\node[anchor=south, font=\scriptsize\bfseries, text=cblue] at (p1.north) {Phase 1: fused filters on one $64{\times}320$ tile per worker at a time (static schedule); 8 passes per tile};
+\node[draw=corange, dashed, rounded corners=3pt, fit=(h)(sm), inner sep=2mm] (p2) {};
+\node[anchor=south, font=\scriptsize\bfseries, text=corange!80!black, align=center] at (p2.north) {Phase 2: tracking (dynamic slabs)};
+\draw[cgray, very thick] ($(lab.east)!0.5!(h.west) + (0,7mm)$) -- ++(0,-14mm) node[below, font=\tiny] {barrier};
+\end{tikzpicture}
+\caption{The pipeline. Phase~1 runs the three filter kernels together on one tile per worker, so blurred rows and gradients stay in small per-worker buffers (gray boxes inside the blue frame) and never go to memory. Only the byte labels are written to a full-frame image. After a barrier, Phase~2 tracks edges in horizontal slabs and then joins paths across slab borders.}
+\label{fig:pipeline}
+\end{figure*}
+
+% =====================================================================================
+\section{Machine and method}
+
+\Q{Machine.} ECE024 has two Intel Xeon Silver 4208 processors (Cascade Lake), each with 8 cores, two hyper-threads per core and a 2.1~GHz base clock. Every core has a 32~KB, 8-way L1 data cache with 64-byte lines and 1~MB of L2; each socket has 11~MB of L3. We use AVX2 only: sixteen 256-bit \texttt{ymm} registers, each holding 16 int16 or 32 uint8 values. Table~\ref{tab:isa} lists the instructions our kernels use~\cite{intelopt,uopsinfo,agner}. Ports 0, 1 and 5 do vector arithmetic, ports 2 and 3 do loads, port 4 stores data, and the front end issues 4 micro-ops per cycle.
+
+\begin{table}[t]
+\caption{Instructions used, on Cascade Lake (per 256-bit vector).}
+\label{tab:isa}
+\centering\scriptsize
+\begin{tabular}{@{}llccl@{}}
+\toprule
+Instruction & Does & Lat. & /cycle & Ports\\
+\midrule
+\texttt{vmovdqu} (load) & load 32 B & 5--7 & 2 & 2, 3\\
+\texttt{vmovdqu} (store) & store 32 B & -- & 1 & 4\\
+\texttt{vpaddw}, \texttt{vpsubw}, \texttt{vpand} & add, sub, logic & 1 & 3 & 0, 1, 5\\
+\texttt{vpabsw}, \texttt{vpmaxsw}, \texttt{vpcmpgtw} & abs, max, cmp & 1 & 2 & 0, 1\\
+\texttt{vpsllw}, \texttt{vpsraw} & shift & 1 & 2 & 0, 1\\
+\texttt{vpmulhrsw}, \texttt{vpmulhuw} & multiply-high & 5 & 2 & 0, 1\\
+\texttt{vpblendvb} & select & 2 & 1 & 2 $\mu$ops\\
+\texttt{vpmovzxbw} & widen 16 B & 3 & 1 & 5\\
+\texttt{vpackuswb}, \texttt{vpshufb} & pack, shuffle & 1 & 1 & 5\\
+\texttt{vpermq} & lane permute & 3 & 1 & 5\\
+\texttt{vpmovmskb} & 32 B $\rightarrow$ 32 bits & 2--3 & 1 & 0\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\Q{Measuring a kernel.} As the milestone feedback asked, each kernel is timed on data that sits in L1. The benchmark first counts the 64-byte lines that the kernel touches and refuses to run if they exceed L1. It then calls the kernel thousands of times and reads the \emph{core-cycle} counter (Linux \texttt{perf\_event}), so results are in operations per cycle and do not depend on the clock frequency. Each run reports the median of 9 trials. We ran every kernel pinned to each of 7 cores (2, 4, \ldots, 14) and report the best core, because a busy hyper-thread sibling on the shared machine can halve a core's throughput. The same programs read port counters (micro-ops dispatched on each port, micro-ops issued, split loads; median of 5 runs on the same core), so each bound in this report can be checked against a measurement.
+
+\Q{Measuring a frame.} The frame program runs the scalar baseline and our pipeline on the same image, compares labels and edges byte for byte, and reports the median of 21 frames after one warm-up frame. ECE024 is shared, and other users' jobs can only slow a run down, so every configuration was measured 5 times and we keep the fastest repeat. Threads are pinned one per physical core (\texttt{OMP\_PLACES=cores}, \texttt{OMP\_PROC\_BIND=close}): 1--8 threads use one socket and 16 threads use both. Thresholds are 60 and 120 throughout.
+
+\Q{Inputs.} All final-build results use one picture: the Apollo photo of the Earth (NASA) at 3840$\times$2160 (``4K''). 360p to 1440p are downscaled from it, and 8K is the 4K photo mirrored 2$\times$2, which keeps a real photo's edge density. Two supporting experiments use an earlier build, and one of them a different photo; they are labeled where they appear.
+
+\Q{Baseline.} The baseline is plain scalar C++ with exactly our integer math (same Gaussian weights, rounding, borders, NMS rule and thresholds), compiled with GCC~8.5 at \texttt{-O3} with auto-vectorization off, and timed as the median of 3 runs. Because it computes the same answer, it doubles as the correctness oracle. All kernels use integers only, so the FLOP count is zero; we count int16 lane operations instead.
+
+% =====================================================================================
+\section{Kernel design}
+\label{sec:kernels}
+
+For every kernel we answer the same questions, in the format of the course exams: the \emph{independent operation} (one output); the \emph{dependent instructions} that make it and their units; the \emph{bottleneck} unit; the \emph{minimum independent operations} in flight (latency $\times$ throughput of that unit); the \emph{peak} those units allow; and the \emph{kernel size} (outputs per loop iteration and registers) with the measured result. Table~\ref{tab:kernels} summarizes the answers.
+
+% -------------------------------------------------------------------------------------
+\subsection{Gaussian blur (5$\times$5, separable)}
+
+\Q{Definition.} A 5$\times$5 Gaussian with $\sigma = 1$ is separable: a 5-tap filter along each row, then the same filter down each column. The 1-D weights are 0.4026 (center), 0.2442 ($\pm 1$) and 0.0545 ($\pm 2$). We store them as Q15 integers (scaled by 32768): $c_1 = 8002$, $c_2 = 1785$ and $c_0 = 32767 - 2c_1 - 2c_2 = 13193$, so that a flat image stays flat. Pixels are scaled by 64 (Q6), $X = p \ll 6$, so fractions survive between passes. With
+\begin{align}
+M(a, c) &= \lfloor (a\,c + 16384) / 32768 \rfloor \quad \text{(one \texttt{vpmulhrsw})},\\
+H(x) &= M(X_x, c_0) + M(X_{x-1} + X_{x+1}, c_1) \nonumber\\
+&\quad + M(X_{x-2} + X_{x+2}, c_2),
+\end{align}
+$H$ is the horizontal pass. The vertical pass $Y$ applies the same formula to five $H$ rows, and the output is $\min(255, \max(0, (Y + 32) \gg 6))$, computed as one more \texttt{vpmulhrsw} by 512 plus a max and a min. Mirrored neighbors share a weight, so they are added \emph{before} the multiply: each pass costs 2 pair adds, 3 multiplies and 2 sum adds per 16 pixels. A pair sum is at most $2 \cdot 255 \cdot 64 = 32640 < 32768$, so it never overflows int16.
+
+\Q{Example.} For the row 38, 33, \textbf{31}, 31, 33 (Q6: 2432, 2112, 1984, 1984, 2112), $H = M(1984, 13193) + M(4096, 8002) + M(4544, 1785) = 799 + 1000 + 248 = 2047$, which is $2047/64 = 31.98$. The exact floating-point filter gives 31.979.
+
+\Q{Independent operation.} One blurred pixel. All pixels are independent, and 16 neighboring columns share one register.
+
+\Q{Dependent instructions.} Per 16 pixels and per pass: 5 loads, 4 \texttt{vpaddw} (ports 0, 1, 5) and 3 \texttt{vpmulhrsw} (ports 0, 1, latency 5). Expanding bytes to Q6 adds 1 \texttt{vpmovzxbw} (port 5) and 1 \texttt{vpsllw}.
+
+\Q{Getting the neighbors into lane $x$.} Vertically, each row is its own register and lane $i$ of every row is the same column, so the five-row window is just five pointers. Horizontally, the neighbors $x-2 \ldots x+2$ sit in the same register as $x$ and must be moved into lane $x$. There are three ways:
+\begin{itemize}
+\item \emph{Shifted loads (ours).} Load the row five times, starting at $p-2, \ldots, p+2$, where $p$ is the address of pixel $x$ (Fig.~\ref{fig:shifted}). Cost: 5 loads on the 2 load ports, about 2.5 cycles per 16 pixels, and no shuffles.
+\item \emph{Shuffles.} 2 aligned loads, then a \texttt{vperm2i128} and 4 \texttt{vpalignr}. All 5 shuffles run on port 5 (1 per cycle), which the widening already uses, so port 5 needs about 8 cycles per 32 bytes against 6 for the arithmetic and becomes the bottleneck.
+\item \emph{Transpose.} Transpose 16$\times$16 blocks, run the vertical code, and transpose back: about 64 shuffles per block, twice.
+\end{itemize}
+We built the shuffle version too. In an earlier whole-Gaussian test it measured 1.538 cycles per pixel against 1.405 for shifted loads: loads have two ports with spare capacity, shuffles have one busy port.
+
+% ---------------------------------------------------------------- shifted loads diagram
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\tiny, x=6.2mm, y=4.2mm]
+\foreach \k/\name in {0/{p$-$2}, 1/{p$-$1}, 2/{p}, 3/{p$+$1}, 4/{p$+$2}} {
+  \node[anchor=east, font=\scriptsize] at (-0.15, -\k) {load \name};
+  \foreach \i in {0,...,7} {
+    \pgfmathtruncatemacro{\o}{\i+\k-2}
+    \ifnum\o<0 \def\lab{x$\o$}\else\ifnum\o=0 \def\lab{x}\else\def\lab{x+\o}\fi\fi
+    \draw[fill=cblue!8] (\i, -\k-0.5) rectangle ++(1, 1);
+    \node at (\i+0.5, -\k) {\lab};
+  }
+  \node at (8.6, -\k) {$\cdots$};
+}
+\foreach \i in {0,...,7} \node[font=\tiny, cgray] at (\i+0.5, 0.95) {lane \i};
+\draw[cred, very thick] (0, 0.5) rectangle (1, -4.5);
+\node[cred, anchor=north, font=\scriptsize, align=center] at (0.5, -4.6) {5 neighbors of output $x$};
+\end{tikzpicture}
+\caption{Horizontal pass with shifted loads. $p$ is the address of pixel $x$; each cell shows which pixel a lane holds. Five loads, each one pixel further along, put the five neighbors of output $x$ in lane 0 of five registers (red box), and likewise the neighbors of $x+i$ in lane $i$. No shuffle is needed.}
+\label{fig:shifted}
+\end{figure}
+
+\Q{Minimum independent operations.} The multiply has a 5-cycle latency and 2 can start per cycle, so $5 \times 2 = 10$ independent multiplies must be in flight to keep ports 0 and 1 busy. One group of 16 pixels has 3 independent multiplies, so one loop iteration handles 4 groups (64 pixels): $4 \times 3 = 12 \ge 10$. In the earlier whole-Gaussian test, 2, 4 and 8 groups took 1.553, 1.405 and 1.558 cycles per pixel; 8 groups needed more than 16 registers and spilled. In the final build, running the vertical pass with one group per iteration raised the kernel from 0.985 to 1.04 cycles per pixel. Fig.~\ref{fig:schedule} shows the difference on the three ALU ports. One group leaves the ports idle while its multiplies are in flight. Four groups issue all 12 multiplies in the first 7 cycles, and in the real loop the out-of-order core overlaps the trailing adds with the next, independent iteration.
+
+% ---------------------------------------------------------------- port schedule diagram
+\newcommand{\labM}{M}\newcommand{\labA}{+}
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=5.0mm, y=4.0mm, font=\tiny,
+  cell/.style={draw=white, minimum width=5.0mm, minimum height=4.0mm, inner sep=0pt, anchor=south west},
+  M/.style={fill=cblue!35}, A/.style={fill=corange!40}]
+% ideal greedy list schedule (loads ready, multiplies first); computed offline
+\begin{scope}
+\node[anchor=west, font=\scriptsize] at (-2.4, 3.6) {1 group (16 px): 7 ops in 8 cycles};
+\foreach \p/\r in {port 0/2, port 1/1, port 5/0} \node[anchor=east] at (0, \r+0.5) {\p};
+\draw[gray!40, step=1] (0,0) grid (13,3);
+\foreach \c/\r/\t/\g in {0/2/M/0, 0/1/A/0, 0/0/A/0, 1/2/M/0, 1/1/M/0, 6/0/A/0, 7/0/A/0}
+  \node[cell, \t] at (\c, \r) {\csname lab\t\endcsname$_\g$};
+\end{scope}
+\begin{scope}[yshift=-21mm]
+\node[anchor=west, font=\scriptsize] at (-2.4, 3.6) {4 groups (64 px): 28 ops in 13 cycles};
+\foreach \p/\r in {port 0/2, port 1/1, port 5/0} \node[anchor=east] at (0, \r+0.5) {\p};
+\draw[gray!40, step=1] (0,0) grid (13,3);
+\foreach \c/\r/\t/\g in {0/2/M/0, 0/1/M/1, 0/0/A/0, 1/2/M/0, 1/1/M/2, 1/0/A/0, 2/2/M/0, 2/1/M/3, 2/0/A/1,
+  3/2/M/1, 3/1/A/2, 3/0/A/1, 4/2/M/1, 4/1/M/2, 4/0/A/2, 5/2/M/2, 5/1/A/3, 5/0/A/3, 6/2/M/3, 6/1/M/3, 6/0/A/0,
+  7/0/A/0, 8/0/A/1, 9/2/A/2, 9/0/A/1, 10/0/A/2, 11/0/A/3, 12/0/A/3}
+  \node[cell, \t] at (\c, \r) {\csname lab\t\endcsname$_\g$};
+\foreach \c in {0,2,...,12} \node[below, cgray] at (\c+0.5, 0) {\c};
+\node[below, cgray] at (6.5, -0.9) {cycle};
+\end{scope}
+\end{tikzpicture}
+\caption{Ideal schedule of one horizontal-pass iteration on the three ALU ports, assuming loads are ready and multiplies go first. M = \texttt{vpmulhrsw} (5-cycle latency, ports 0/1), + = \texttt{vpaddw}; the subscript is the group. With one group the ports wait for the multiply latency. With four groups, ports 0 and 1 are busy with multiplies from cycle 0; the trailing adds overlap the next iteration in the real core.}
+\label{fig:schedule}
+\end{figure}
+
+% ---------------------------------------------------------------- kernel charts
+\begin{figure*}[t]
+\centering
+% Source: origin/final results/l1.csv (best core per kernel: Gaussian core 8, Sobel core 8, NMS core 2)
+%         and results/ports.csv (same core). Issue ceiling = 224 / (issued * cpp * 16 / 4) = 19.19.
+\begin{tikzpicture}
+\begin{axis}[width=0.43\textwidth, height=4.6cm, ybar, bar width=24pt, bar shift=0pt,
+  ymin=0, ymax=68, ytick={0,12,24,36,48}, xmin=-0.6, xmax=2.6, xtick={0,1,2}, xticklabels={Gaussian, Sobel, NMS + thr.},
+  ylabel={int16 lane ops / cycle}, ymajorgrids,
+  title={(a) Kernels on L1-resident data, one core},
+  legend style={at={(0.5,0.99)}, anchor=north, legend columns=2}, rectlegend]
+\addplot[fill=gray!15, draw=cgray] coordinates {(0,48) (1,48) (2,41.38)};
+\addplot[fill=cblue!70, draw=cblue] coordinates {(0,14.28) (1,40.63) (2,34.13)};
+\legend{peak (functional units), measured}
+\draw[corange, very thick] (axis cs:-0.36,19.19) -- (axis cs:0.36,19.19);
+\node[corange!85!black, anchor=west, font=\tiny, align=left, inner sep=1.5pt] at (axis cs:0.37,19.19) {issue\\ceiling\\19.2};
+\node[font=\tiny, anchor=south] at (axis cs:0,48) {peak 48};
+\node[font=\tiny, anchor=south] at (axis cs:1,48) {peak 48};
+\node[font=\tiny, anchor=south] at (axis cs:2,41.38) {peak 41.4};
+\node[font=\tiny, anchor=north, white, align=center, inner sep=2pt] at (axis cs:0,14.28) {14.3\\30\%};
+\node[font=\tiny, anchor=north, white, align=center, inner sep=2pt] at (axis cs:1,40.63) {40.6\\85\%};
+\node[font=\tiny, anchor=north, white, align=center, inner sep=2pt] at (axis cs:2,34.13) {34.1\\82\%};
+\end{axis}
+\end{tikzpicture}\hfill
+\begin{tikzpicture}
+\begin{axis}[width=0.57\textwidth, height=4.6cm, ybar, bar width=4.5pt,
+  ymin=0, ymax=118, ytick={0,25,50,75,100}, xmin=-0.5, xmax=6.5, xtick={0,...,6},
+  xticklabels={port 0, port 1, port 5, load p2, load p3, store p4, issue / 4},
+  ylabel={\% of cycles busy}, ymajorgrids,
+  title={(b) Measured port use (PMU counters)}, rectlegend,
+  legend style={at={(0.5,0.99)}, anchor=north, legend columns=3}]
+\addplot[fill=cblue!70, draw=cblue] coordinates {(0,52.1) (1,55.2) (2,49.3) (3,56.4) (4,57.0) (5,26.9) (6,74.4)};
+\addplot[fill=cgreen!70, draw=cgreen] coordinates {(0,82.4) (1,85.5) (2,83.4) (3,55.9) (4,59.3) (5,69.6) (6,88.8)};
+\addplot[fill=cpurple!70, draw=cpurple] coordinates {(0,83.8) (1,84.7) (2,82.3) (3,48.2) (4,49.0) (5,4.9) (6,73.4)};
+\legend{Gaussian, Sobel, NMS + threshold}
+\end{axis}
+\end{tikzpicture}
+\caption{(a) Each kernel on L1-resident data, one core (best of 7 cores): measured int16 operations per cycle against the functional-unit peak, with the percentage of peak reached. The orange line is the most the Gaussian's measured instruction mix (46.7 micro-ops per 16 outputs) allows at 4 micro-ops per cycle. (b) Fraction of cycles in which each port dispatched a micro-op, and micro-ops issued per cycle divided by 4. Sobel and NMS keep the ALU ports (0, 1, 5) above 80\% busy; the Gaussian's are only about half busy.}
+\label{fig:kernels}
+\end{figure*}
+
+\Q{Implementation.} The horizontal loop (the vertical loop is the same with five row pointers):
+\begin{lstlisting}
+v5tap(l2,l1,c,r1,r2): center = LOAD(c)
+  inner = ADD(LOAD(l1), LOAD(r1))
+  outer = ADD(LOAD(l2), LOAD(r2))
+  return ADD(ADD(MUL(center,c0), MUL(inner,c1)),
+             MUL(outer,c2))
+for (v = 0; v + 4 <= vectors; v += 4) {  // 64 px
+  h0 = v5tap(s-2,  s-1,  s,    s+1,  s+2)
+  h1 = v5tap(s+14, s+15, s+16, s+17, s+18)
+  h2 = v5tap(s+30, ..., s+34)
+  h3 = v5tap(s+46, ..., s+50)
+  STORE(ring+0, h0) ... STORE(ring+48, h3)
+  s += 64; ring += 64
+}
+\end{lstlisting}
+
+\Q{Peak.} Count only the useful work: 7 operations per 16 pixels per pass. The 3 multiplies need ports 0/1 ($3/2$ cycles) and all 7 fit on ports 0/1/5 ($7/3$ cycles), so 7 vectors take $\max(3/2, 7/3) = 7/3$ cycles and the peak is $7 \cdot 16/(7/3) = 48$ int16 operations per cycle.
+
+\Q{Kernel size and registers.} 64 outputs per iteration (4 groups). The registers hold 3 weight vectors and the 4 groups' pair sums, products and sums: the horizontal loop uses 15 of the 16 \texttt{ymm} registers and the vertical loop all 16, with no spills in the disassembly.
+
+\Q{Result and bottleneck.} The steady state (one new image row expanded and filtered into the ring, then one vertical row) runs at 0.98 cycles per pixel, or 14.3 operations per cycle: 30\% of the peak of 48 (best of 7 cores, core 8). The counters (Fig.~\ref{fig:kernels}b) show that the multiply ports are \emph{not} the limit: ports 0, 1 and 5 are busy only 49--55\% of cycles. The tighter bound is the number of instructions. The front end issued 46.7 micro-ops per 16 outputs for 14 useful operations per pixel: besides the arithmetic there are 11 loads per 16 pixels, widening, rounding, clamping, three stores, loop control and short-row overhead. At 4 micro-ops per cycle those need at least 11.7 cycles, so even perfect issue would give at most $224/11.7 = 19.2$ operations per cycle. We reach 74\% of this ceiling. The loop already keeps one plain pointer per stream, because an indexed address would split each load-and-add into two micro-ops on this core. The measured issue rate is 2.98 of 4 micro-ops per cycle, and the counters we read do not identify where the remaining cycles go. Split loads are a likely candidate. We measured 0.28 per cycle, about 4.3 per 16 outputs: four of the five horizontal loads and all five vertical loads are unaligned, so each crosses a cache line on every second vector and uses a load port twice. Isolating their cost needs an aligned-versus-shifted experiment or stall counters, which we did not run on the final build.
+
+% -------------------------------------------------------------------------------------
+\subsection{Sobel gradient and magnitude}
+
+\Q{Definition.} With $L, C, R$ the left, center and right pixels of one blurred row, every row is reduced once to $D = R - L$ and $S = L + 2C + R$. Then, for rows top, middle and bottom,
+\begin{equation}
+G_x = D_t + 2D_m + D_b,\quad G_y = S_b - S_t,\quad M = |G_x| + |G_y|.
+\end{equation}
+Since $|G_x|, |G_y| \le 1020$ and $M \le 2040$, int16 is exact.
+
+\Q{Example.} For the patch with rows (30, 32, 40), (31, 35, 60), (33, 50, 90): $G_x = 10 + 2 \cdot 29 + 57 = 125$, $G_y = (33 + 100 + 90) - (30 + 64 + 40) = 89$, so $M = 214$.
+
+\Q{Independent operation.} One output pixel ($G_x$, $G_y$, $M$).
+
+\Q{Dependent instructions.} Per new input row: 3 loads and 4 add/sub ($D$, $R + C$, $2(R + C)$, $S$). Per output row: 2 adds ($E = D_m + D_b$, $G_x = E_{\text{prev}} + E$), 1 sub ($G_y$), 2 \texttt{vpabsw}, 1 add ($M$) and 3 stores. Adds and subs run on ports 0, 1, 5; abs on ports 0, 1.
+
+\Q{Bottleneck and minimum independent operations.} The vector ALU ports. Every instruction has a 1-cycle latency and 3 can start per cycle, so 3 ready ALU instructions per cycle are enough. Sliding down the rows is a chain, so independence comes from 2 column groups per iteration. Each group runs 10 ALU instructions per output row in chains at most 4 deep, and the next row's 4 (\texttt{ROW}) do not depend on the current row at all. With 2 groups the scheduler sees about 20 instructions per row, so more than 3 are almost always ready.
+
+\Q{Peak.} One iteration is 10 output rows $\times$ 32 columns. Each group executes $4 \cdot 12 + 6 \cdot 10 + 1 = 109$ ALU instructions for 160 outputs. Only the 20 abs are limited to 2 ports, and all 109 fit on 3 ports, so the peak is $3 \times 16 = 48$ operations per cycle.
+
+\Q{Kernel size and registers.} 10 rows $\times$ 32 columns $= 320$ outputs. Each group keeps $D_m$, $E_{\text{prev}}$, $S_t$, $S_m$ and the next row's $D$, $S$ live: 12 registers plus temporaries, 16 in total. Moving down one row only renames registers, so nothing is reloaded. $L$ and $C$ are used once and come straight from memory.
+
+\Q{Implementation.}
+\begin{lstlisting}
+for (x = 0; x < width; x += 32) {     // 2 groups
+  for g in 0,1: ROW(row0)->Dt,St; ROW(row1)->Dm,Sm
+                Ep = Dt + Dm; ROW(row2)->Dn,Sn
+  for (r = 0; r < 10; r++)
+    for g in 0,1 {
+      D,S = Dn,Sn; ROW(row r+3) -> Dn,Sn
+      E = Dm + D;  Gx = Ep + E;  Gy = S - St
+      M = ABS(Gx) + ABS(Gy)
+      STORE M, Gx, Gy
+      Dm = D; Ep = E; St = Sm; Sm = S
+    }
+}
+ROW(p): R=LOAD(p+2); D=R-LOAD(p); T=R+LOAD(p+1)
+        S = (T+T) - D
+\end{lstlisting}
+
+\Q{Result.} 40.6 operations per cycle, 85\% of peak (0.27 cycles per output, core 8). The counters agree: ports 0, 1 and 5 are each 82--86\% busy, and the front end issues 3.55 of 4 micro-ops per cycle (89\%), so Sobel is close to both the ALU limit and the issue limit. Unrolling all 10 rows by hand gave 2 stack spills and \emph{lower} speed (40.47 $\rightarrow$ 39.40 in a paired test), so we keep the compiler-unrolled loop. The order of the adds matters: without GCC's \texttt{-fschedule-insns -fsched-pressure} the compiler reorders them, spills registers and reaches only about 70\% of peak.
+
+% -------------------------------------------------------------------------------------
+\subsection{Non-maximum suppression + double threshold}
+
+\Q{Definition.} A pixel stays only if it is a peak along its gradient direction. With $t = 0.414\,|G_x|$ ($\tan 22.5^\circ$, computed as \texttt{vpmulhuw}$(|G_x|, 27146)$; OpenCV's CPU Canny also uses scaled integer comparisons~\cite{opencv}), the direction is horizontal if $|G_y| \le t$, vertical if $|G_y| > t + 2|G_x|$, and diagonal otherwise; the sign of $G_x G_y$ picks the diagonal. For the two neighbors $n_1, n_2$ along that direction, the keep test is
+\begin{equation}
+c > n_1 \wedge c \ge n_2 \iff c > \max(n_1,\, n_2 - 1),
+\end{equation}
+which is exact for integers. So every direction is \emph{one} threshold, all four can be computed before the direction is known, and three blends pick one. The double threshold runs in the same register: the label is 0 if $c \le \max(\text{limit}, \text{low})$, otherwise $1 + (c > \text{high})$.
+
+\Q{Example.} For the Sobel example, $|G_x| = 125$, $|G_y| = 89$ and $t = 51$. Since $89 > 51$ and $89 \le 51 + 250$, the direction is diagonal; $G_x$ and $G_y$ have the same sign, which selects the top-left and bottom-right neighbors.
+
+\Q{Independent operation.} One label.
+
+\Q{Dependent instructions.} Per 16 pixels: 11 loads (2 gradients, 8 neighbors, 1 center); 2 abs, 1 multiply-high, 2 adds and 2 compares for the direction; 1 xor and 1 shift for the sign; 4 sub + 4 max for the thresholds; 3 blends (2 micro-ops each); and 1 max, 2 compares, 1 sub and 1 and for the label. Per 32 pixels there is also 1 pack, 1 \texttt{vpermq} (port 5) and one 32-byte store.
+
+\Q{Bottleneck and minimum independent operations.} The ALU ports, as for Sobel. The longest chain is about 23 cycles (load, abs, multiply, add, compare, 3 blends, compare, and), but that is latency, not throughput: one loop step has 4 column groups $\times$ 2 rows $= 8$ independent groups. Running the multiply unit at its \emph{full} rate would need $5 \times 2 = 10$ multiplies in flight, but NMS does not need that: with 1 multiply per group and the loop bound by the ALU ports at $116/3 = 38.7$ cycles per 64 labels, it needs only about $4/38.7 \times 5 \approx 0.5$ multiplies in flight, and 8 are available. Unrolling all 10 rows spilled and dropped from 33.8 to 18.2 operations per cycle.
+
+\Q{Peak.} 100 ALU instructions per 64 outputs (1600 lane operations) need 116 port slots once blends, packs and permutes are counted. On 3 ports that is $1600/(116/3) = 41.38$ operations per cycle.
+
+\Q{Kernel size and registers.} 2 rows $\times$ 64 columns $= 128$ labels per step. The loop uses all 16 registers, including 4 constants (1, 27146, low, high), with no vector spills. The 8 neighbors are used once each, so they come straight from memory. Two groups of 16 words pack into one 32-byte store.
+
+\noindent\begin{minipage}{\columnwidth}
+\Q{Implementation.} Per group of 16 pixels (8 groups per loop step):
+\begin{lstlisting}
+ax = ABS(LOAD gx); ay = ABS(LOAD gy)
+t = MULHI(ax, 27146)
+not_h = GT(ay, t); vert = GT(ay, t + 2ax)
+sign = SRA(XOR(gx, gy), 15)
+th = MAX(LOAD left, LOAD right - 1)   // tv, td1, td2 alike
+limit = BLEND(vert, tv, BLEND(not_h,
+          BLEND(sign, td2, td1), th))
+label = AND(GT(c, MAX(limit, low)), 1 - GT(c, high))
+// two groups -> PACKUS -> PERMQ -> one 32-byte store
+\end{lstlisting}
+\end{minipage}
+
+\Q{Result.} 34.1 operations per cycle, 82\% of peak (0.73 cycles per label, core 2), with ports 0, 1 and 5 82--85\% busy. Fusing the threshold adds 4 instructions per 16 pixels and removes a whole pass over the image.
+
+% -------------------------------------------------------------------------------------
+\subsection{Hysteresis on bit masks}
+
+\Q{Definition.} A strong label is an edge. A weak label is an edge if an 8-connected path of weak labels reaches a strong one.
+
+\Q{Design.} The obvious code is a queue, one pixel at a time. We store 1 bit per pixel instead: \texttt{vpcmpeqb} + \texttt{vpmovmskb} turn 32 labels into 32 bits, so a 64-bit word holds 64 pixels. One sweep updates a word with a few scalar operations,
+\[
+\textit{reach} \mathrel{|}= \textit{weak} \wedge (\textit{reach} \ll 1 \mid \textit{reach} \gg 1 \mid \textit{reach}_{\text{row above}} \ldots),
+\]
+and new bits then run along the row inside the word until they stop. Sweeps alternate down and up. On photos most words contain no weak pixel, so only words that do are visited. Paths still growing after 16 sweeps are finished by a queue seeded only with the pixels next to the reached set. A \texttt{vpshufb} + \texttt{vpcmpeqb} pair writes the 255/0 bytes back, 32 at a time.
+
+\Q{Independent operation and bound.} One 64-pixel word per sweep, but sweep $k+1$ depends on sweep $k$ and the number of sweeps depends on the image, so there is no fixed peak. On a 256$\times$8 label tile in L1 it takes 1.07 cycles per pixel with 1\% strong and 11\% weak labels, and 1.12 with 5\% strong and 73\% weak (best of 7 cores). The cost is nearly independent of edge density.
+
+% ---------------------------------------------------------------- kernel summary table
+\begin{table}[t]
+\caption{Kernel summary (one core, data in L1, best of 7 cores).}
+\label{tab:kernels}
+\centering\footnotesize
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+ & Gaussian & Sobel & NMS + thr. & Hysteresis\\
+\midrule
+Output & blurred px & $G_x, G_y, M$ & label & edge bit\\
+Bottleneck & issue (4/cyc) & ports 0, 1, 5 & ports 0, 1, 5 & sweep chain\\
+Needed in flight & 10 mul & 3 ALU ops & 0.5 mul$^*$ & --\\
+Available & 12 mul & $\approx$20 ALU$^\dagger$ & 8 mul & 1 word\\
+Outputs / iter. & 64 & 320 & 128 & 64\\
+Peak (ops/cyc) & 48 & 48 & 41.38 & --\\
+Measured & 14.3 & 40.6 & 34.1 & 1.07 cyc/px\\
+\% of peak & 30\% & 85\% & 82\% & --\\
+\bottomrule
+\end{tabular}
+
+\smallskip{\scriptsize $^*$At NMS's own ALU-bound rate, not the multiply unit's full rate. $^\dagger$Per output row, 2 groups, chains at most 4 deep.}
+\end{table}
+
+\subsection{What if the hardware changed?}
+The bottlenecks also answer the usual exam question of which machine change would help. \emph{Multiplies on port 5:} no kernel would speed up. The Gaussian is issue-bound, with its multiply ports only 55\% busy. Sobel has no multiplies. NMS has 52 instructions per 64 labels that run only on ports 0 and 1, but they need 26 cycles against the 38.7 that its 116 port slots need on three ports, so they are not its limit. \emph{A third load port:} helps the Gaussian only where split loads queue up; Sobel's and NMS's load ports are 48--59\% busy. \emph{A 6-wide front end:} helps the Gaussian most and Sobel somewhat (89\% of issue). \emph{A one-micro-op blend:} NMS's peak would rise from 41.4 to 46.2 operations per cycle, because its 12 blends would cost 12 port slots per 64 labels instead of 24.
+
+% =====================================================================================
+\section{Fusing the kernels: tiles and cache}
+\label{sec:fusion}
+
+Run one stage at a time over a 4K image and every stage reads and writes a full image: 8~MB of bytes, then 50~MB of int16 gradient planes. That traffic misses every cache. Fig.~\ref{fig:fusion} and Table~\ref{tab:fusion} show what fusion bought in an earlier build of the same kernels, measured on the same 4K Earth photo with 8 workers. \emph{Separate} runs the SIMD stages one after another through full intermediate images. \emph{Partial} still writes the full blurred image, but keeps Sobel's planes local and thresholds inside NMS. \emph{Tiled} also produces the blurred rows locally, as in Fig.~\ref{fig:pipeline}. All three produced identical labels and edges. Filter time fell from 12.63 to 2.47~ms, while tracking barely changed (2.34 to 2.10~ms), so nearly all of the 3.28$\times$ comes from the filters. In a separate single-core counter run (32 warmed 4K calls), retired loads that missed L1 fell from 0.193 to 0.058 per pixel. The rest of this section explains how the fused version is sized.
+
+% ---------------------------------------------------------------- fusion ablation chart
+\begin{figure}[t]
+\centering
+% Source: older build, native 4K Apollo photo, 8 workers (archive/docs/final/WALKTHROUGH.md,
+% design-report-template.tex): filter + track ms = 12.630+2.344, 7.156+2.365, 2.465+2.101.
+\begin{tikzpicture}
+\begin{axis}[width=\columnwidth, height=3.3cm, xbar stacked, bar width=9pt,
+  xmin=0, xmax=18, ytick=data, symbolic y coords={Tiled, Partial, Separate}, enlarge y limits=0.3,
+  xlabel={ms per 4K frame, 8 workers (earlier build)}, xmajorgrids, rectlegend,
+  legend style={at={(0.98,0.04)}, anchor=south east, legend columns=1}, reverse legend=false,
+  yticklabel style={font=\scriptsize}]
+\addplot[fill=cblue!70, draw=cblue] coordinates {(12.630,Separate) (7.156,Partial) (2.465,Tiled)};
+\addplot[fill=corange!70, draw=corange] coordinates {(2.344,Separate) (2.365,Partial) (2.101,Tiled)};
+\legend{filters, tracking}
+\node[anchor=west, font=\tiny] at (axis cs:14.974,Separate) {14.97};
+\node[anchor=west, font=\tiny] at (axis cs:9.521,Partial) {9.52};
+\node[anchor=west, font=\tiny] at (axis cs:4.566,Tiled) {4.57 (3.28$\times$)};
+\end{axis}
+\end{tikzpicture}
+\caption{Fusion ablation (earlier build, 4K Earth photo, 8 workers, median frame time). Fusing the filter kernels per tile removes most of the filter time; tracking is nearly unchanged.}
+\label{fig:fusion}
+\end{figure}
+
+\begin{table}[t]
+\caption{Fusion ablation, earlier build, 4K Earth photo. Times are median ms per frame; the third column is the speedup from 1 to 8 workers; misses are retired loads per pixel from a separate single-core counter run.}
+\label{tab:fusion}
+\centering\footnotesize
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Version & 1 worker & 8 workers & 1 $\rightarrow$ 8 & L1 miss & L2 miss\\
+\midrule
+Separate & 37.68 & 14.97 & 2.52$\times$ & 0.1934 & 0.0252\\
+Partial & 28.06 & 9.52 & 2.95$\times$ & 0.1515 & 0.0205\\
+Tiled & 23.29 & 4.57 & 5.10$\times$ & 0.0581 & 0.0175\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{One pass: work backwards from the labels}
+
+A tile is 64 label rows by 320 label columns, filled in 8 passes of 8 label rows (Fig.~\ref{fig:passes}):
+\begin{itemize}
+\item \emph{NMS} compares each pixel with its neighbors, so 8 label rows need $M$ one row above and below: 10 gradient rows.
+\item \emph{Sobel} is 3$\times$3, so 10 gradient rows need 12 blurred rows.
+\item \emph{Gaussian} fills those rows from a 5-row ring of horizontal rows; each new blurred row needs one new image row.
+\item The next pass moves down 8 rows. The bottom 4 blurred rows are reused in place, so only 8 new ones are blurred.
+\end{itemize}
+Columns work the same way: 320 labels (5 NMS steps of 64) need 322 gradient columns, rounded up to 352 (11 Sobel steps of 32), which need 354 blurred columns and 358 image columns. The price of the halo is that Sobel computes 10 rows to keep 8, which is 25\% extra Sobel work.
+
+% ---------------------------------------------------------------- passes diagram
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=0.8mm, y=2.6mm, font=\tiny]
+\def\rw{14}
+% blurred rows 0..11 at y=-j; gradients align with blurred rows 1..10; labels with 2..9
+\foreach \j in {0,...,11} {
+  \ifnum\j>7 \def\col{cred!35}\else\def\col{cblue!15}\fi
+  \draw[fill=\col] (0,-\j-0.45) rectangle ++(\rw,0.9);
+}
+\foreach \i in {1,...,10} \draw[fill=cgreen!20] (28,-\i-0.45) rectangle ++(\rw,0.9);
+\foreach \k in {2,...,9} \draw[fill=cpurple!20] (56,-\k-0.45) rectangle ++(\rw,0.9);
+\node[align=center, font=\scriptsize] at (7, 1.9) {12 blurred rows\\(uint16)};
+\node[align=center, font=\scriptsize] at (35, 1.9) {10 rows of\\$M, G_x, G_y$};
+\node[align=center, font=\scriptsize] at (63, 1.9) {8 label rows\\(uint8)};
+\draw[-{Stealth[length=3pt]}] (15,-5.5) -- node[above, align=center] {Sobel\\3$\times$3} (27,-5.5);
+\draw[-{Stealth[length=3pt]}] (43,-5.5) -- node[above, align=center] {NMS +\\threshold} (55,-5.5);
+\draw[decorate, decoration={brace, amplitude=3pt, mirror}] (-0.8,-7.6) -- (-0.8,-11.4)
+  node[midway, left=3pt, align=right, text=cred] {reused by\\next pass};
+\node[align=right, anchor=east] at (-1.5,-3.5) {from the\\Gaussian\\ring};
+\draw[decorate, decoration={brace, amplitude=3pt}] (71,-1.6) -- (71,-9.4)
+  node[midway, right=3pt, align=left] {pass $p$:\\label rows\\$8p \ldots 8p{+}7$};
+\end{tikzpicture}
+\caption{One pass, worked backwards from 8 label rows: each stage needs one more row of neighbors above and below. The 4 red blurred rows are reused by the next pass without copying.}
+\label{fig:passes}
+\end{figure}
+
+\subsection{Buffers and cache lines per kernel}
+
+Each OpenMP worker owns the buffers in Table~\ref{tab:buffers}, allocated once by the worker itself and reused for every tile. Table~\ref{tab:lines} counts the 64-byte lines each kernel reads and writes in one pass.
+
+\begin{table}[t]
+\caption{Per-worker buffers (allocated once per worker).}
+\label{tab:buffers}
+\centering\footnotesize
+\begin{tabular}{@{}llrl@{}}
+\toprule
+Buffer & Shape & Bytes & Used by\\
+\midrule
+Temp row & 384 int16 (Q6) & 768 & Gaussian expand\\
+Ring & 5 $\times$ 416 int16 & 4,160 & Gaussian H $\rightarrow$ V\\
+Blurred rows & 68 $\times$ 480 uint16 & 65,280 & Gaussian $\rightarrow$ Sobel\\
+$M, G_x, G_y$ & 3 $\times$ 10 $\times$ 480 int16 & 28,800 & Sobel $\rightarrow$ NMS\\
+Edge labels & 8 $\times$ 384 uint8 & 3,072 & right/bottom tiles only\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\caption{Cache lines (64 B) per pass of an interior tile.}
+\label{tab:lines}
+\centering\scriptsize
+\begin{tabular}{@{}lp{3.6cm}p{2.3cm}@{}}
+\toprule
+Kernel & Reads (lines) & Writes (lines)\\
+\midrule
+Gaussian & 8 image rows $\times$ 7 = 56, temp row 13, ring 60 & 8 blurred $\times$ 12 = 96\\
+Sobel & 12 blurred $\times$ 12 = 144 & 30 rows $\times$ 11 = 330\\
+NMS + thr. & $M$ 110, $G_x$ 88, $G_y$ 88 = 286 & 8 labels $\times$ 6 = 48\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A blurred row is 354 values $\times$ 2 bytes = 708 bytes, or 12 lines; a gradient row is 352 $\times$ 2 = 704 bytes, or 11 lines. The biggest step is Sobel: $12 \times 12 + 30 \times 11 = 474$ lines (29.6~KB) touched while it runs, against 512 lines in L1. Whether they fit depends on the sets they map to, not only on their total.
+
+\subsection{Where the lines land in L1}
+
+L1 has $32768 / (64 \times 8) = 64$ sets of 8 ways, and a line at address $a$ always goes to set $(a / 64) \bmod 64$. A row is contiguous, so its lines fill \emph{neighboring} sets: blurred row 0 uses sets 0--11. Rows pile up in one set only where they wrap around. We pad every row to 480 values = 960 bytes = 15 lines, so row $j$ starts in set $15j \bmod 64$: 0, 15, 30, 45, 60, 11, 26, \ldots. Because 15 and 64 share no factor, the starts cycle through all 64 sets. A 512-value pitch (16 lines) would only ever start rows in sets 0, 16, 32 and 48.
+
+Fig.~\ref{fig:pitch} counts the lines per set during one Sobel step, with the buffers laid out as in the worker's buffer struct (gradient planes directly after the 68 blurred rows) and the blur buffer starting at set 0. With the 480 pitch, at most 9 lines want any one set, so in this model only 3 lines (in sets 11, 26 and 41) must be evicted during the step. With a 512 pitch, 44 sets would hold 10 or 11 lines and 110 of the 474 lines would not fit. This is a modeled occupancy, not a measured miss count. We did measure one alternative: a 448-value pitch (14 lines, so starts repeat every 32 rows) lowered Sobel from 40.47 to 39.54 operations per cycle in a paired test.
+
+% ---------------------------------------------------------------- L1 set occupancy chart
+\begin{figure}[t]
+\centering
+% Source: computed from the buffer layout (blur rows 0..11 at j*pitch, gradient rows at 68*pitch + r*pitch,
+% 708-byte and 704-byte rows); same model as origin/final scripts/diagrams.py. Values: min(n,8) and max(n-8,0).
+\pgfplotsset{pitchax/.style={width=\columnwidth, height=2.75cm, ybar stacked, bar width=2.1pt,
+  xmin=-1, xmax=64, ymin=0, ymax=12, ytick={0,4,8,12}, xtick={0,8,...,64}, ymajorgrids,
+  ylabel={lines}, title style={at={(0.0,1.0)}, anchor=south west, yshift=-2pt}}}
+\begin{tikzpicture}
+\begin{axis}[pitchax, title={480-value pitch (15 lines, ours): max 9 per set, 3 lines over 8 ways}, xticklabels={}]
+\addplot[fill=cblue!60, draw=none] coordinates {(0,8)(1,8)(2,8)(3,8)(4,7)(5,7)(6,7)(7,8)(8,7)(9,7)(10,7)(11,8)(12,8)(13,7)(14,7)(15,8)(16,8)(17,8)(18,8)(19,7)(20,7)(21,7)(22,8)(23,7)(24,7)(25,7)(26,8)(27,8)(28,7)(29,7)(30,8)(31,8)(32,8)(33,8)(34,7)(35,7)(36,7)(37,8)(38,7)(39,7)(40,7)(41,8)(42,8)(43,7)(44,7)(45,8)(46,8)(47,8)(48,8)(49,7)(50,7)(51,7)(52,7)(53,6)(54,6)(55,6)(56,8)(57,7)(58,6)(59,6)(60,8)(61,8)(62,7)(63,7)};
+\addplot[fill=cred, draw=none] coordinates {(11,1)(26,1)(41,1)};
+\draw[cgray, dashed] (axis cs:-1,8) -- (axis cs:64,8);
+\end{axis}
+\end{tikzpicture}
+
+\begin{tikzpicture}
+\begin{axis}[pitchax, title={512-value pitch (16 lines): max 11 per set, 110 lines over 8 ways}, xlabel={L1 set (one Sobel step, 474 lines)}]
+\addplot[fill=cblue!60, draw=none] coordinates {(0,8)(1,8)(2,8)(3,8)(4,8)(5,8)(6,8)(7,8)(8,8)(9,8)(10,8)(11,3)(12,0)(13,0)(14,0)(15,0)(16,8)(17,8)(18,8)(19,8)(20,8)(21,8)(22,8)(23,8)(24,8)(25,8)(26,8)(27,3)(28,0)(29,0)(30,0)(31,0)(32,8)(33,8)(34,8)(35,8)(36,8)(37,8)(38,8)(39,8)(40,8)(41,8)(42,8)(43,3)(44,0)(45,0)(46,0)(47,0)(48,8)(49,8)(50,8)(51,8)(52,8)(53,8)(54,8)(55,8)(56,8)(57,8)(58,8)(59,3)(60,0)(61,0)(62,0)(63,0)};
+\addplot[fill=cred, draw=none] coordinates {(0,3)(1,3)(2,3)(3,3)(4,3)(5,3)(6,3)(7,3)(8,3)(9,3)(10,3)(16,3)(17,3)(18,3)(19,3)(20,3)(21,3)(22,3)(23,3)(24,3)(25,3)(26,3)(32,2)(33,2)(34,2)(35,2)(36,2)(37,2)(38,2)(39,2)(40,2)(41,2)(42,2)(48,2)(49,2)(50,2)(51,2)(52,2)(53,2)(54,2)(55,2)(56,2)(57,2)(58,2)};
+\draw[cgray, dashed] (axis cs:-1,8) -- (axis cs:64,8);
+\end{axis}
+\end{tikzpicture}
+\caption{Lines per L1 set during one Sobel step for two row pitches (modeled from the buffer layout). Lines above the dashed line (8 ways) cannot all stay resident and are shown in red.}
+\label{fig:pitch}
+\end{figure}
+
+\subsection{What we tried and did not keep}
+
+\Q{Smaller passes.} Fewer label rows per pass shrink the working set but add halo work: 4 label rows need 6 Sobel rows (50\% extra) and 6 need 8 (33\%). On a 256$\times$72 test tile, 4, 6 and 8 rows gave L1 load-miss rates of 3.7\%, 5.4\% and 7.9\%, and 55,233, 54,270 and 55,778 cycles per tile. On whole 4K frames with 8 workers they measured 3.313, 3.322 and 3.314~ms, within run-to-run variation. A plausible explanation is that the extra Sobel halo rows cost about what the fewer misses saved. We keep 8 rows, which divide the 64-row tile evenly.
+
+\Q{Smaller gradient buffer.} Storing $M$ plus a 2-bit direction instead of $G_x$ and $G_y$ cut L1 misses per tile from 2,734 to 1,483, but cycles rose from 54,888 to 55,490, because computing the direction inside Sobel added 20 multiplies, 20 blends and 12 spills per 320 pixels. We keep three planes.
+
+% =====================================================================================
+\section{Parallelization}
+\label{sec:parallel}
+
+The filters and the tracker have different dependencies, so they get different schedules inside one OpenMP~\cite{openmp} team (Fig.~\ref{fig:omp}).
+
+\begin{figure}[t]
+\begin{lstlisting}
+#pragma omp parallel
+{
+  Scratch &s = my_buffers();          // once per worker
+  #pragma omp for schedule(static)
+  for (tile i) filter_tile(i, s);     // 8 passes each
+  // implicit barrier: every label exists
+  #pragma omp for schedule(dynamic,1)
+  for (slab k) hysteresis_slab(k);    // 2 per worker
+  while (any seam changed) {
+    #pragma omp for reduction(|:active)
+    for (slab k) collect_seam_pixels(k);
+    #pragma omp for schedule(dynamic,1)
+    for (slab k) flood_inside_slab(k);
+  }
+}
+\end{lstlisting}
+\caption{OpenMP structure of one frame. One parallel region holds the static filter loop, the dynamic tracking loop and the seam rounds.}
+\label{fig:omp}
+\end{figure}
+
+\Q{Phase 1: static tiles.} A 4K frame has $12 \times 34 = 408$ tiles, and every interior tile does the same work. A static schedule gives each of 16 workers one contiguous run of about 26 tiles (about two tile rows), with no locks or queue, and tiles write disjoint label rectangles. Each worker's buffers are its own and are first touched by that worker, so their pages sit on its socket. The frame program also first-touches the input, label and edge images in parallel by rows, with the same static split.
+
+\Q{Shared cache lines.} A tile is 320 bytes = 5 lines wide, but labels start at column 1, so two neighboring tiles write the same line once per row at their border. Within one worker's run the neighbor is the same worker, so only borders between two workers' runs are shared: about 64 lines per worker per frame.
+
+\Q{Phase 2: dynamic slabs.} Tracking cost depends on how many weak pixels a slab holds, which varies across a photo. There are 2 horizontal slabs per worker, and a worker that finishes early takes the next one. Inside a slab the bit-mask tracker runs with no communication.
+
+\Q{Phase 3: seams.} An edge can cross a slab border. After the slabs finish, every slab reads the stable edge rows on the other side of its two borders, collects its weak pixels that touch an edge there (32 pixels per instruction), and floods from them inside its own slab. Rounds repeat until none changes, so a path can cross several borders or come back. Every round has one writer per pixel.
+
+% =====================================================================================
+\section{Results}
+
+\Q{Correctness.} \texttt{make check} runs the pipeline against the baseline on 24 synthetic cases (8 sizes from 5$\times$5 to 3840$\times$177; flat, ramp and noise images; 4 threads) and on the 4K Earth photo (8 threads). Every kernel benchmark also checks its own output first: the Gaussian against the scalar filter, Sobel on 100 fills (all-zero, all-255, stripes, random), NMS on 400 fills (ties, both diagonal signs, small and full value ranges), and hysteresis on a sparse and a dense tile. In the size and thread sweeps below, all 2,640 frames (120 runs of 21 timed frames plus one checked warm-up) matched the baseline's labels and edges.
+
+% ---------------------------------------------------------------- sizes chart
+\begin{figure*}[t]
+\centering
+% Source: origin/final results/sizes.csv, fastest of 5 repeats per (size, threads) by total_ms;
+% baseline = fastest of the 5 baseline medians. Throughput = W*H/1e6 / ms.
+% ms: base 10.242 41.436 75.454 130.549 267.536 1095.602; 1T 0.6177 2.1502 4.7999 8.7218 18.7599 74.8248;
+%     16T 0.2083 0.5274 0.8045 1.3072 2.5766 9.611
+\begin{tikzpicture}
+\begin{axis}[width=0.5\textwidth, height=4.6cm, ymode=log, ymin=0.012, ymax=8,
+  xmin=-0.3, xmax=5.3, xtick={0,...,5}, xticklabels={360p, 720p, 1080p, 1440p, 4K, 8K},
+  ylabel={megapixels / ms (log)}, xlabel={image size (Earth photo)}, ymajorgrids,
+  title={(a) Throughput across image sizes},
+  ytick={0.01,0.1,1,10}, yticklabels={0.01,0.1,1,10},
+  legend style={at={(0.98,0.17)}, anchor=south east}, log basis y=10]
+\addplot[cgray, mark=square*, mark size=1.4pt, thick] coordinates {(0,0.0225) (1,0.0222) (2,0.0275) (3,0.0282) (4,0.0310) (5,0.0303)};
+\addplot[cblue, mark=*, mark size=1.4pt, thick] coordinates {(0,0.373) (1,0.429) (2,0.432) (3,0.423) (4,0.442) (5,0.443)};
+\addplot[cpurple, mark=triangle*, mark size=1.8pt, thick] coordinates {(0,1.106) (1,1.747) (2,2.578) (3,2.820) (4,3.219) (5,3.452)};
+\legend{scalar baseline (1 thread), ours 1 thread, ours 16 threads}
+\end{axis}
+\end{tikzpicture}\hfill
+\begin{tikzpicture}
+\begin{axis}[width=0.5\textwidth, height=4.6cm, ybar, bar width=7pt, ymin=0, ymax=132,
+  xmin=-0.5, xmax=5.5, xtick={0,...,5}, xticklabels={360p, 720p, 1080p, 1440p, 4K, 8K},
+  ylabel={speedup over baseline ($\times$)}, xlabel={image size (Earth photo)}, ymajorgrids,
+  title={(b) Speedup over the scalar baseline}, rectlegend,
+  nodes near coords, nodes near coords style={font=\tiny},
+  point meta=explicit symbolic, legend style={at={(0.02,0.98)}, anchor=north west}]
+\addplot[fill=cblue!70, draw=cblue] coordinates {(0,16.6)[17] (1,19.3)[19] (2,15.7)[16] (3,15.0)[15] (4,14.3)[14] (5,14.6)[15]};
+\addplot[fill=cpurple!70, draw=cpurple] coordinates {(0,49.2)[49] (1,78.6)[79] (2,93.8)[94] (3,99.9)[100] (4,103.8)[104] (5,114.0)[114]};
+\legend{1 thread, 16 threads}
+\end{axis}
+\end{tikzpicture}
+\caption{Final build on the Earth photo at six sizes. (a) Throughput in megapixels per millisecond (higher is better). (b) Speedup over the scalar baseline. Each point is the fastest of 5 repeats, each the median of 21 frames; every frame matches the baseline exactly.}
+\label{fig:sizes}
+\end{figure*}
+
+\Q{Across sizes.} Fig.~\ref{fig:sizes} shows the size sweep. On one core our code is 14--19$\times$ faster than the baseline at every size: 18.76~ms against 267.5~ms at 4K (14.3$\times$). On 16 cores it reaches 104$\times$ at 4K (2.58~ms), 94$\times$ at 1080p (0.80~ms) and 114$\times$ at 8K (9.61~ms). Throughput on 16 cores rises from 1.1 megapixels/ms at 360p to 3.2 at 4K and 3.5 at 8K, because small images have too few tiles to keep 16 cores busy: 360p has only 12. The Earth photo is a hard case for tracking: its clouds produce many weak edges, so on one core tracking takes 8.46~ms of the 18.76~ms 4K frame (45\%). On a portrait photo we also tested, tracking took 23\% of the frame.
+
+% ---------------------------------------------------------------- threads chart
+\begin{figure*}[t]
+\centering
+% Source: origin/final results/threads.csv, fastest of 5 repeats per (size, threads) by total_ms.
+% 1080p total 4.6738 2.684 1.6066 1.024 0.801 0.8066; filter 2.4405 1.5399 0.9324 0.5303 0.3931 0.3955
+% 4K    total 18.7118 11.0183 5.8167 3.5288 2.5591 2.5442; filter 10.6407 6.5204 3.4617 1.9912 1.4557 1.5464;
+%       track 8.0711 4.4979 2.355 1.5376 1.1033 0.9978
+\begin{tikzpicture}
+\begin{axis}[width=0.5\textwidth, height=4.6cm, xmin=0, xmax=17, ymin=0, ymax=19,
+  xtick={1,2,4,8,12,16}, ytick={0,2,...,16}, scaled y ticks=false, xlabel={threads (one per physical core)}, ylabel={speedup over 1 thread},
+  ymajorgrids, title={(a) Strong scaling (Earth photo)},
+  legend style={at={(0.015,0.985)}, anchor=north west, legend columns=2, fill=white,
+    /tikz/every even column/.append style={column sep=4pt}}]
+\addplot[cblue, mark=*, mark size=1.3pt, thick] coordinates {(1,1) (2,1.74) (4,2.91) (8,4.56) (12,5.83) (16,5.79)};
+\addplot[cblue, dashed, mark=o, mark size=1.3pt] coordinates {(1,1) (2,1.58) (4,2.62) (8,4.60) (12,6.21) (16,6.17)};
+\addplot[cpurple, mark=*, mark size=1.3pt, thick] coordinates {(1,1) (2,1.70) (4,3.22) (8,5.30) (12,7.31) (16,7.35)};
+\addplot[cpurple, dashed, mark=o, mark size=1.3pt] coordinates {(1,1) (2,1.63) (4,3.07) (8,5.34) (12,7.31) (16,6.88)};
+\addplot[corange, dotted, mark=diamond*, mark size=1.5pt, thick] coordinates {(1,1) (2,1.79) (4,3.43) (8,5.25) (12,7.32) (16,8.09)};
+\addplot[gray, dotted] coordinates {(1,1) (16,16)};
+\legend{1080p whole frame, 1080p filters, 4K whole frame, 4K filters, 4K tracking, ideal}
+\draw[gray] (axis cs:8.5,0) -- (axis cs:8.5,10.4);
+\node[font=\tiny, cgray, anchor=south west] at (axis cs:8.6,0.3) {2nd socket $\rightarrow$};
+\end{axis}
+\end{tikzpicture}\hfill
+\begin{tikzpicture}
+\begin{axis}[width=0.5\textwidth, height=4.6cm, ybar stacked, bar width=11pt, ymin=0, ymax=22,
+  symbolic x coords={1,2,4,8,12,16}, xtick=data, enlarge x limits=0.12,
+  xlabel={threads}, ylabel={ms per 4K frame}, ymajorgrids,
+  title={(b) Where the 4K time goes}, rectlegend,
+  legend style={at={(0.98,0.98)}, anchor=north east}]
+\addplot[fill=cblue!70, draw=cblue] coordinates {(1,10.6407) (2,6.5204) (4,3.4617) (8,1.9912) (12,1.4557) (16,1.5464)};
+\addplot[fill=corange!70, draw=corange] coordinates {(1,8.0711) (2,4.4979) (4,2.355) (8,1.5376) (12,1.1033) (16,0.9978)};
+\legend{{filters (Gaussian, Sobel, NMS)}, {hysteresis + seams}}
+\node[font=\tiny, anchor=south] at (axis cs:1,18.71) {18.71};
+\node[font=\tiny, anchor=south] at (axis cs:2,11.02) {11.02};
+\node[font=\tiny, anchor=south] at (axis cs:4,5.82) {5.82};
+\node[font=\tiny, anchor=south] at (axis cs:8,3.53) {3.53};
+\node[font=\tiny, anchor=south] at (axis cs:12,2.56) {2.56};
+\node[font=\tiny, anchor=south] at (axis cs:16,2.54) {2.54};
+\end{axis}
+\end{tikzpicture}
+\caption{Thread sweep of the final build on the Earth photo (fastest of 5 repeats). (a) Speedup over one thread at 1080p and 4K: whole frame (solid), filter phase only (dashed) and, at 4K, tracking only (dotted). Threads 9--16 run on the second socket. (b) 4K time split into the filter phase and the tracking phase, with the frame total on top.}
+\label{fig:threads}
+\end{figure*}
+
+\Q{Scaling.} Fig.~\ref{fig:threads} shows the thread sweep, a separate set of runs from the size sweep (its 1-thread 4K frame is 18.71~ms). At 4K the whole frame speeds up 5.3$\times$ on 8 cores (one socket) and 7.4$\times$ on 16 (18.71 $\rightarrow$ 2.54~ms). At 1080p it reaches 5.8$\times$ on 12 cores (4.67 $\rightarrow$ 0.80~ms) and no more on 16. The two phases behave differently:
+\begin{itemize}
+\item \emph{Tracking} scales best: 8.1$\times$ on 16 cores at 4K (8.07 $\rightarrow$ 1.00~ms). Dynamic slabs balance the uneven cloud regions, and few seam rounds are needed.
+\item \emph{Filters} scale 5.3$\times$ on 8 cores (10.64 $\rightarrow$ 1.99~ms) and 7.3$\times$ on 12 (1.46~ms), but 16 cores are no faster (1.55~ms). Threads 9--16 run on the second socket, with its own L3 and memory controller. We have no counter-based explanation for the flat step from 12 to 16. Likely causes are a lower turbo clock with more active cores, input rows read across sockets, and other users' jobs on the shared node, which a 16-core run is more likely to meet.
+\end{itemize}
+
+\Q{From kernel cycles to frame cycles.} On one core, 4K filtering takes 10.30~ms (size sweep) for 8.3~M pixels. Assuming the core runs at 3.0--3.2~GHz under turbo (frame times are wall-clock, so this is an estimate), that is 3.7--4.0 cycles per pixel. The L1 kernel results, scaled by each stage's halo, add up to about 2.3 cycles per label pixel:
+\begin{itemize}
+\item Gaussian: $0.98 \times 1.06$ (68/64 rows) $\times\, 1.15$ (368/320 columns) $= 1.20$;
+\item Sobel: $0.27 \times 1.25$ (10/8 rows) $\times\, 1.10$ (352/320 columns) $= 0.37$;
+\item NMS + threshold: $0.73$.
+\end{itemize}
+The remaining 1.4--1.7 cycles per pixel go to reading the image (prefetched one pass ahead), writing labels into the 4K-wide label image, data that no longer fits L1 between kernels, and calls and border handling at partial tiles. Tracking adds 8.46~ms on one core, about as much again.
+
+% =====================================================================================
+\section{Response to the milestone feedback}
+
+\Q{``How do I read the Gaussian description? What are the functions?''} The functions are now defined with their exact integer meaning ($M$, $H$ and the rounding) in Section~\ref{sec:kernels}-A, with a worked example on real pixel values.
+
+\Q{``Instead of the horizontal product, wouldn't a permute or shuffle (less than 5 cycles) be better?''} A shuffle cannot replace the multiply, which applies the weight. What shuffles \emph{can} replace is how the neighbors reach lane $x$. We do that with shifted loads on the two load ports instead of 5 shuffles on the single shuffle port, and we measured the shuffle version: 1.538 against 1.405 cycles per pixel. The 5-cycle latency of the multiply is hidden by independent multiplies, so only its throughput matters.
+
+\Q{``With only 4 groups of 16 outputs, how is the 5-cycle latency pipelined? Is that why you are below 50\%? What is the bottleneck?''} Ports 0 and 1 need $5 \times 2 = 10$ multiplies in flight; one iteration has $4 \times 3 = 12$ once their inputs are loaded (Fig.~\ref{fig:schedule}), and iterations also overlap out of order. The counters show the multiply ports only about 55\% busy, so multiply latency is not the limit. The tightest bound we found is instruction count: 46.7 micro-ops per 16 outputs cap the kernel at 19.2 operations per cycle, and we reach 14.3, 74\% of that cap. Split loads are a likely cause of the remaining gap, but we have not isolated their cost.
+
+\Q{``Why compute a resource floor, and what does it assume? Do you have enough independent operations?''} The floor tells us \emph{which} unit stops each kernel, so we know what to change. It counts every instruction of the real loop on every unit it can use (ALU ports, load ports, store port, issue width) and takes the largest. It assumes perfect scheduling, data in L1, balanced port use and a split load costing two load slots. We now check it with counters (Fig.~\ref{fig:kernels}b) instead of trusting it, and Table~\ref{tab:kernels} lists, per kernel, the independent instructions needed in flight against those available, in the same units.
+
+\Q{``Measure on data that fits in L1.''} Every kernel number in this report comes from L1-resident data: the benchmark counts the touched lines and stops if they exceed L1. For the Gaussian we also measured 0.0009 L1 load misses per cycle. Memory effects appear only in the whole-frame results.
+
+% =====================================================================================
+\section{Future directions}
+
+\Q{An inexact, faster blur.} We also built a Gaussian from byte averages (\texttt{vpavgb}: two per cycle on 32 byte lanes), which computes a binomial $[1\,4\,6\,4\,1]/16$ approximation of the blur. On L1-resident data it reaches 46.4 of 64 operations per cycle (72\%). Table~\ref{tab:vpavgb} compares it with our exact Q15 Gaussian inside the full pipeline. These runs used an earlier build, on Dec.~3, and the portrait photo we used before the Earth photo, which has fewer edges. Their absolute times are therefore not comparable with the rest of this report; only the ratio between the two columns is. At 16 threads the byte-average blur saves 14\% at 4K (1.75 $\rightarrow$ 1.51~ms) and 19\% at 1080p. It rounds differently (about +1 gray level), so its output does not match the weighted filter bit for bit, and we kept the exact filter as the main design.
+
+\begin{table}[t]
+\caption{Exact Q15 Gaussian vs.\ byte-average (\texttt{vpavgb}) Gaussian inside the full pipeline. Earlier build (Dec.~3), portrait photo with fewer edges; median of 21 frames, ms.}
+\label{tab:vpavgb}
+\centering\footnotesize
+\begin{tabular}{@{}rrrrr@{}}
+\toprule
+ & \multicolumn{2}{c}{1080p} & \multicolumn{2}{c}{4K}\\
+\cmidrule(lr){2-3}\cmidrule(l){4-5}
+Threads & exact & \texttt{vpavgb} & exact & \texttt{vpavgb}\\
+\midrule
+1 & 3.40 & 2.44 & 12.35 & 10.40\\
+2 & 1.81 & 1.33 & 6.45 & 5.35\\
+4 & 0.98 & 0.86 & 4.04 & 3.15\\
+8 & 0.67 & 0.55 & 2.35 & 1.96\\
+16 & 0.58 & 0.47 & 1.75 & 1.51\\
+\midrule
+Scalar & \multicolumn{2}{c}{60.5} & \multicolumn{2}{c}{217}\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\Q{Rolling Sobel + NMS.} Run Sobel and NMS 6 rows at a time and keep the last two $M$ rows instead of recomputing them. The gradient buffer drops from 30 rows to 20 (330 lines to 220), which leaves the Sobel step well inside L1. The cost is saving Sobel's sliding sums between calls; we estimate a gain of 2--4\% of filter time, because misses are not today's bottleneck.
+
+\Q{A leaner exact Gaussian.} The Gaussian is issue-bound, so the win is fewer instructions. Fusing the vertical pass into the horizontal loop would save a store and 5 loads per 16 pixels, and aligning the center load would remove some split loads.
+
+\Q{Tracking cost.} On the cloudy Earth photo tracking is 45\% of a single-core 4K frame. Sweeping two rows per word update, and starting from seeds found during NMS (where the labels are already in registers), would cut its work.
+
+\Q{Filters across sockets.} The filter phase stops improving past 12 cores. Giving each socket a contiguous band of the image, with its own input rows and labels, is the next step to try.
+
+% =====================================================================================
+\section{Conclusion}
+
+Starting each kernel from its functional units gave Sobel 85\% and NMS 82\% of their peaks on one core, and the hardware counters showed that the Gaussian's limit is instruction count, not its multiplies. Fusing the filters into 64$\times$320 tiles, with a 15-line row pitch so that the 474 lines of the largest step spread over L1's 64 sets, removed the full-image traffic between stages; in an earlier build this alone took an 8-worker 4K frame from 14.97 to 4.57~ms. Static tiles and dynamic slabs then took a 4K frame of the Earth photo from 267.5~ms (scalar) to 18.76~ms on one core and 2.58~ms on 16 cores, a 104$\times$ speedup with bit-exact output. The next limits are the filter phase across two sockets and the cost of tracking on edge-rich photos.
+
+\begin{thebibliography}{9}
+\bibitem{canny} J.~Canny, ``A computational approach to edge detection,'' \emph{IEEE Trans. Pattern Anal. Mach. Intell.}, vol.~8, no.~6, pp.~679--698, 1986.
+\bibitem{intelopt} Intel, \emph{Intel 64 and IA-32 Architectures Optimization Reference Manual}, 2023.
+\bibitem{uopsinfo} A.~Abel and J.~Reineke, ``uops.info: Characterizing latency, throughput, and port usage of instructions on Intel microarchitectures,'' in \emph{Proc. ASPLOS}, 2019, pp.~673--686.
+\bibitem{agner} A.~Fog, \emph{Instruction Tables}, Technical University of Denmark, 2022.
+\bibitem{opencv} OpenCV, \texttt{modules/imgproc/src/canny.cpp}, release 4.10.0, 2024.
+\bibitem{openmp} OpenMP Architecture Review Board, \emph{OpenMP Application Programming Interface, Version 4.5}, 2015.
+\end{thebibliography}
+
+\end{document}

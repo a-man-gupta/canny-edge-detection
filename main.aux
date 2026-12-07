@@ -1,0 +1,65 @@
+\relax 
+\citation{canny}
+\citation{intelopt,uopsinfo,agner}
+\@writefile{toc}{\contentsline {section}{\numberline {I}Introduction}{1}{}\protected@file@percent }
+\@writefile{lot}{\contentsline {table}{\numberline {I}{\ignorespaces Instructions used, on Cascade Lake (per 256-bit vector).}}{1}{}\protected@file@percent }
+\newlabel{tab:isa}{{I}{1}{}{table.1}{}}
+\@writefile{toc}{\contentsline {section}{\numberline {II}Machine and method}{1}{}\protected@file@percent }
+\@writefile{lof}{\contentsline {figure}{\numberline {1}{\ignorespaces The pipeline. Phase~1 runs the three filter kernels together on one tile per worker, so blurred rows and gradients stay in small per-worker buffers (gray boxes inside the blue frame) and never go to memory. Only the byte labels are written to a full-frame image. After a barrier, Phase~2 tracks edges in horizontal slabs and then joins paths across slab borders.}}{2}{}\protected@file@percent }
+\newlabel{fig:pipeline}{{1}{2}{}{figure.1}{}}
+\@writefile{toc}{\contentsline {section}{\numberline {III}Kernel design}{2}{}\protected@file@percent }
+\newlabel{sec:kernels}{{III}{2}{}{section.3}{}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {\mbox  {III-A}}Gaussian blur (5$\times $5, separable)}{2}{}\protected@file@percent }
+\@writefile{lof}{\contentsline {figure}{\numberline {2}{\ignorespaces Horizontal pass with shifted loads. $p$ is the address of pixel $x$; each cell shows which pixel a lane holds. Five loads, each one pixel further along, put the five neighbors of output $x$ in lane 0 of five registers (red box), and likewise the neighbors of $x+i$ in lane $i$. No shuffle is needed.}}{2}{}\protected@file@percent }
+\newlabel{fig:shifted}{{2}{2}{}{figure.2}{}}
+\@writefile{lof}{\contentsline {figure}{\numberline {3}{\ignorespaces Ideal schedule of one horizontal-pass iteration on the three ALU ports, assuming loads are ready and multiplies go first. M = \texttt  {vpmulhrsw} (5-cycle latency, ports 0/1), + = \texttt  {vpaddw}; the subscript is the group. With one group the ports wait for the multiply latency. With four groups, ports 0 and 1 are busy with multiplies from cycle 0; the trailing adds overlap the next iteration in the real core.}}{3}{}\protected@file@percent }
+\newlabel{fig:schedule}{{3}{3}{}{figure.3}{}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {\mbox  {III-B}}Sobel gradient and magnitude}{3}{}\protected@file@percent }
+\citation{opencv}
+\@writefile{lof}{\contentsline {figure}{\numberline {4}{\ignorespaces (a) Each kernel on L1-resident data, one core (best of 7 cores): measured int16 operations per cycle against the functional-unit peak, with the percentage of peak reached. The orange line is the most the Gaussian's measured instruction mix (46.7 micro-ops per 16 outputs) allows at 4 micro-ops per cycle. (b) Fraction of cycles in which each port dispatched a micro-op, and micro-ops issued per cycle divided by 4. Sobel and NMS keep the ALU ports (0, 1, 5) above 80\% busy; the Gaussian's are only about half busy.}}{4}{}\protected@file@percent }
+\newlabel{fig:kernels}{{4}{4}{}{figure.4}{}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {\mbox  {III-C}}Non-maximum suppression + double threshold}{4}{}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {\mbox  {III-D}}Hysteresis on bit masks}{4}{}\protected@file@percent }
+\@writefile{lot}{\contentsline {table}{\numberline {II}{\ignorespaces Kernel summary (one core, data in L1, best of 7 cores).}}{5}{}\protected@file@percent }
+\newlabel{tab:kernels}{{II}{5}{}{table.2}{}}
+\@writefile{lof}{\contentsline {figure}{\numberline {5}{\ignorespaces Fusion ablation (earlier build, 4K Earth photo, 8 workers, median frame time). Fusing the filter kernels per tile removes most of the filter time; tracking is nearly unchanged.}}{5}{}\protected@file@percent }
+\newlabel{fig:fusion}{{5}{5}{}{figure.5}{}}
+\@writefile{toc}{\contentsline {section}{\numberline {IV}Fusing the kernels: tiles and cache}{5}{}\protected@file@percent }
+\newlabel{sec:fusion}{{IV}{5}{}{section.4}{}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {\mbox  {IV-A}}One pass: work backwards from the labels}{5}{}\protected@file@percent }
+\@writefile{lot}{\contentsline {table}{\numberline {III}{\ignorespaces Fusion ablation, earlier build, 4K Earth photo. Times are median ms per frame; the third column is the speedup from 1 to 8 workers; misses are retired loads per pixel from a separate single-core counter run.}}{5}{}\protected@file@percent }
+\newlabel{tab:fusion}{{III}{5}{}{table.3}{}}
+\@writefile{lof}{\contentsline {figure}{\numberline {6}{\ignorespaces One pass, worked backwards from 8 label rows: each stage needs one more row of neighbors above and below. The 4 red blurred rows are reused by the next pass without copying.}}{5}{}\protected@file@percent }
+\newlabel{fig:passes}{{6}{5}{}{figure.6}{}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {\mbox  {IV-B}}Buffers and cache lines per kernel}{5}{}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {\mbox  {IV-C}}Where the lines land in L1}{5}{}\protected@file@percent }
+\citation{openmp}
+\@writefile{lot}{\contentsline {table}{\numberline {IV}{\ignorespaces Per-worker buffers (allocated once per worker).}}{6}{}\protected@file@percent }
+\newlabel{tab:buffers}{{IV}{6}{}{table.4}{}}
+\@writefile{lot}{\contentsline {table}{\numberline {V}{\ignorespaces Cache lines (64 B) per pass of an interior tile.}}{6}{}\protected@file@percent }
+\newlabel{tab:lines}{{V}{6}{}{table.5}{}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {\mbox  {IV-D}}What we tried and did not keep}{6}{}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {V}Parallelization}{6}{}\protected@file@percent }
+\newlabel{sec:parallel}{{V}{6}{}{section.5}{}}
+\@writefile{lof}{\contentsline {figure}{\numberline {7}{\ignorespaces Lines per L1 set during one Sobel step for two row pitches (modeled from the buffer layout). Lines above the dashed line (8 ways) cannot all stay resident and are shown in red.}}{6}{}\protected@file@percent }
+\newlabel{fig:pitch}{{7}{6}{}{figure.7}{}}
+\@writefile{lof}{\contentsline {figure}{\numberline {8}{\ignorespaces OpenMP structure of one frame. One parallel region holds the static filter loop, the dynamic tracking loop and the seam rounds.}}{6}{}\protected@file@percent }
+\newlabel{fig:omp}{{8}{6}{}{figure.8}{}}
+\@writefile{toc}{\contentsline {section}{\numberline {VI}Results}{6}{}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {VII}Response to the milestone feedback}{7}{}\protected@file@percent }
+\@writefile{lot}{\contentsline {table}{\numberline {VI}{\ignorespaces Exact Q15 Gaussian vs.\ byte-average (\texttt  {vpavgb}) Gaussian inside the full pipeline. Earlier build (Dec.~3), portrait photo with fewer edges; median of 21 frames, ms.}}{7}{}\protected@file@percent }
+\newlabel{tab:vpavgb}{{VI}{7}{}{table.6}{}}
+\@writefile{toc}{\contentsline {section}{\numberline {VIII}Future directions}{7}{}\protected@file@percent }
+\bibcite{canny}{1}
+\bibcite{intelopt}{2}
+\bibcite{uopsinfo}{3}
+\bibcite{agner}{4}
+\bibcite{opencv}{5}
+\bibcite{openmp}{6}
+\@writefile{lof}{\contentsline {figure}{\numberline {9}{\ignorespaces Final build on the Earth photo at six sizes. (a) Throughput in megapixels per millisecond (higher is better). (b) Speedup over the scalar baseline. Each point is the fastest of 5 repeats, each the median of 21 frames; every frame matches the baseline exactly.}}{8}{}\protected@file@percent }
+\newlabel{fig:sizes}{{9}{8}{}{figure.9}{}}
+\@writefile{lof}{\contentsline {figure}{\numberline {10}{\ignorespaces Thread sweep of the final build on the Earth photo (fastest of 5 repeats). (a) Speedup over one thread at 1080p and 4K: whole frame (solid), filter phase only (dashed) and, at 4K, tracking only (dotted). Threads 9--16 run on the second socket. (b) 4K time split into the filter phase and the tracking phase, with the frame total on top.}}{8}{}\protected@file@percent }
+\newlabel{fig:threads}{{10}{8}{}{figure.10}{}}
+\@writefile{toc}{\contentsline {section}{\numberline {IX}Conclusion}{8}{}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{References}{8}{}\protected@file@percent }
+\gdef \@abspage@last{8}
