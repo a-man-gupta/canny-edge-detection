@@ -1,67 +1,81 @@
 #pragma once
-
+// =====================================================================================
+// Stage 1: 5x5 Gaussian blur (sigma = 1), separable, AVX2, int16 fixed point.
+//
+// The 5x5 filter is split into two 5-tap passes that use the same weights:
+//
+//   horizontal  H(x) = M(X(x), c0) + M(X(x-1) + X(x+1), c1) + M(X(x-2) + X(x+2), c2)
+//   vertical    Y(y) = M(H(y), c0) + M(H(y-1) + H(y+1), c1) + M(H(y-2) + H(y+2), c2)
+//   output      blur = clamp((Y + 32) >> 6, 0, 255)
+//
+// where
+//   X = pixel << 6                 the pixel in "Q6" (6 fraction bits), 0 .. 16320
+//   M(a, c) = (a * c + 16384) >> 15   a rounded multiply by c / 32768 (one vpmulhrsw)
+//   c0, c1, c2                     the Q15 weights of the 1-D Gaussian (13193, 8002, 1785 for
+//                                  sigma = 1), with c0 + 2 c1 + 2 c2 = 32767
+//
+// Pairs of mirrored neighbours are added BEFORE the multiply (the filter is symmetric), so each
+// pass costs 2 pair adds + 3 multiplies + 2 sum adds = 7 vector instructions per 16 pixels.
+// A pair sum is at most 2 * 255 * 64 = 32640 < 32768, so it never overflows int16.
+//
+// How the tiled pipeline uses it (see src/pipeline/canny_tiled.cpp), one image row at a time:
+//   gaussian_horizontal_crop expands one image row and filters only the columns
+//   Sobel needs. The first requested column lands at the aligned ring start.
+//   gaussian_vert_normalized_u16 filters five such rows directly into Sobel's input.
+// Moving down one output row needs one new image row: the other four ring rows are reused.
+//
+// SIMD layout: one ymm register = 16 int16 values = 16 neighbouring columns.
+//   Horizontal: the neighbours x-2 .. x+2 are loaded with five overlapping loads that start one
+//               column apart (p-2, p-1, p, p+1, p+2). Lane i of each load is then the right
+//               neighbour for output i, so no shuffle is needed (loads have 2 ports, the shuffle
+//               unit has 1).
+//   Vertical:   the five rows are five pointers; lane i of every row is the same column.
+// =====================================================================================
 #include <cstddef>
 #include <cstdint>
 
-// =====================================================================================
-// 5x5 Gaussian blur, separable, AVX2 int16 fixed point. uint8 image in, blurred pixels out.
-//
-//   Row by row   expand    one uint8 image row -> Q6 int16 row with 2 reflected samples per side
-//                horiz     that row -> one horizontal-filter row, stored in a five-row ring
-//                vert      the five ring rows around y -> one blurred row
-//                          (gaussian_vert_row writes uint8, gaussian_vert_row_u16 writes uint16)
-//   Width        any w >= 5. Loops handle 64 pixels (four 16-lane groups) per iteration; the
-//                horizontal and uint16 vertical passes store whole 16-lane vectors past w.
-//   Workspace    gaussian_work_create(w): one expand row and the ring (8 row slots), per thread.
-//
-// The tiled pipeline calls expand + horiz once per image row it needs and vert once per blurred
-// row Sobel needs, so a 64-row tile reads 68 image rows and keeps only five filter rows live.
-// =====================================================================================
-//
-// Part 1 kernel (gaussian_kernel.cpp): 5x5 Gaussian blur, AVX2 integer, uint8 in and uint8 out.
-//
-// Numeric contract (NOT the float blur of canny_scalar.cpp; see gaussian_ref_q):
-//   X = pixel << 6                          (Q6, 0..16320)
-//   M(a, c) = (a * c + 16384) >> 15         (vpmulhrsw), c is a Q15 weight
-//   H = M(X0,c0) + M(X-1 + X+1, c1) + M(X-2 + X+2, c2)      horizontal, Q6, int16
-//   Y = M(H0,c0) + M(H-1 + H+1, c1) + M(H-2 + H+2, c2)      vertical,   Q6, int16
-//   out = clamp((Y + 32) >> 6, 0, 255)
-// c0 + 2*c1 + 2*c2 = 32767, so a flat image is preserved and every pair sum stays below 32768.
-// Borders reflect without repeating the edge sample (the scalar code's reflect()).
+// Q15 weights of the 1-D 5-tap Gaussian.
 struct GaussQ15 {
-  int16_t c0, c1, c2;
+  int16_t c0, c1, c2;   // centre, +-1, +-2
 };
 
-// Q15 weights of the 1-D Gaussian with the given sigma (taps -2..2), summing to exactly 32767.
+// Weights for the given sigma, rounded so that c0 + 2*c1 + 2*c2 = 32767 exactly.
 GaussQ15 gaussian_q15(float sigma);
 
-// Reusable buffers for one image width. Not thread-safe: one workspace per thread.
+// Per-thread workspace: the temp (expanded) row and the horizontal row ring of horizontal results.
+// Both are 4096-byte aligned. Not thread-safe: create one per OpenMP worker.
 struct GaussianWork;
-GaussianWork* gaussian_work_create(int w);
+GaussianWork* gaussian_work_create(int max_width);
 void gaussian_work_destroy(GaussianWork* work);
+int16_t* gaussian_scratch(GaussianWork* work);              // temp row, points at sample 0
+int16_t* gaussian_ring_row(GaussianWork* work, int slot);   // ring slot 0..(GAUSS_BATCH + 3)
 
-// Whole image, w >= 5 and h >= 5. in and out must not overlap.
-void gaussian_u8(int w, int h, const uint8_t* in, uint8_t* out, const GaussQ15& q, GaussianWork* work);
-
-// Same result through column strips (work created with gaussian_work_create(strip)); every strip but the
-// last is `strip` wide, the last at least 4 wide. For images much wider than L1/L2 holds five rows of.
-void gaussian_u8_strips(int w, int h, const uint8_t* in, uint8_t* out, const GaussQ15& q, GaussianWork* work,
-                        int strip, int prefetch_rows);
-
-// The three per-row phases, exposed so gaussian_driver can time them one by one.
-// expand: uint8 row -> Q6 int16 row with the reflected 2-sample borders; scratch is
-//         scratch_base(work) and receives samples -2..w+1 around sample 0.
-// horiz:  Q6 int16 row (with borders) -> horizontal filter result, nv = ceil(w/16) vectors.
-// vert:   five horizontal rows (rows y-2..y+2) -> w uint8 output pixels.
-int16_t* gaussian_scratch(GaussianWork* work);     // points at sample 0 (32-byte aligned)
-int16_t* gaussian_ring_row(GaussianWork* work, int slot);
+// uint8 row of w pixels -> Q6 int16 row. Writes samples -2 .. w+1: the two samples beyond each
+// end are mirror images (sample -1 = sample 1, sample w = sample w-2), like the scalar reference.
 void gaussian_expand_row(const uint8_t* in, int16_t* scratch, int w);
+
+// Horizontal pass over ceil(w/16) vectors of 16 outputs. Reads scratch[-2 .. 16*ceil(w/16)+1].
 void gaussian_horiz_row(const int16_t* scratch, int16_t* hrow, int w, const GaussQ15& q);
-void gaussian_vert_row(const int16_t* const rows[5], uint8_t* out, int w, const GaussQ15& q);
-// Same values as gaussian_vert_row, written as uint16 in [0, 255]: Sobel's input type, so the
-// tiled pipeline needs no uint8 round trip. Stores ceil(w/16) whole vectors and reads the rows
-// that far, so out and rows need room for w rounded up to 16.
+
+// Vertical pass + rounding: rows[0..4] are the horizontal rows y-2 .. y+2. Writes w values
+// (rounded up to a multiple of 16) as uint16 in [0, 255], the type Sobel reads.
 void gaussian_vert_row_u16(const int16_t* const rows[5], uint16_t* out, int w, const GaussQ15& q);
 
-// Plain scalar reference of the contract above (exact, any size >= 5x5).
-void gaussian_ref_q(int w, int h, const uint8_t* in, uint8_t* out, const GaussQ15& q);
+// Filter the requested columns into aligned ring storage starting at column zero.
+void gaussian_horizontal_crop(GaussianWork* work, const uint8_t* input, int width, int first, int count, int16_t* dst, const GaussQ15& q);
+
+// Normalized Gaussian applied to horizontal rows produced from uint8 pixels.
+void gaussian_vert_normalized_u16(const int16_t* const r[5], uint16_t* out, int w, const GaussQ15& q);
+
+// Full-width interior strips. Four history rows precede each batch of new rows.
+constexpr int GAUSS_BATCH = 4;
+void gaussian_vertical_block(const int16_t* const* rows, uint16_t* dst, int stride, const GaussQ15& q);
+
+// Interior tile: keep the latest four horizontal rows across consecutive blur passes.
+struct GaussianBand {
+  static constexpr int width = 192, pitch = width + 16, history_pitch = 416;
+  alignas(64) int16_t history[4 * history_pitch]{};
+  alignas(64) int16_t expanded[12 * pitch]{};
+};
+void gaussian_band_rows(GaussianBand& band, const uint8_t* const* input, int rows,
+                        uint16_t* dst, const GaussQ15& q);

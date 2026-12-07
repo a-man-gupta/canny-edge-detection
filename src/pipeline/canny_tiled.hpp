@@ -1,48 +1,30 @@
 #pragma once
-#include "../kernels/gaussian/gaussian_kernel.hpp"
-
 // =====================================================================================
-// Fused, tiled Canny: Gaussian -> Sobel -> NMS + threshold per tile, then hysteresis.
+// The fused, tiled, parallel Canny pipeline.
 //
-// 1. Tiles. OpenMP splits the label image into tiles of up to 64 rows x `strip` columns
-//    (strip = 64..320, 320 in production). Each worker owns its tiles and its scratch.
+// Phase 1 - filters (OpenMP static schedule over tiles):
+//   The image is cut into tiles of 64 label rows x 320 label columns. One worker runs all three
+//   filter stages on its tile and keeps every intermediate row in its own small buffers, so the
+//   intermediate images never go to memory. A tile is done in 8 passes of 8 label rows:
 //
-// 2. One tile, eight label rows per pass (64-row tile = 8 passes):
+//       Gaussian  12 blurred rows   (5-row ring of horizontal rows -> vertical pass)
+//         -> Sobel  10 rows of M, Gx, Gy   (1 halo row above and below for NMS)
+//           -> NMS + double threshold  8 label rows, written straight into the label image
 //
-//      image rows ──expand + horiz──▶ 5-row Gaussian ring ──vert──▶ blurred rows (uint16)
-//                                                                       │ 12 rows
-//                                                                       ▼
-//                                                Sobel (SOBEL_ROWS = 10): M, Gx, Gy planes
-//                                                                       │ 10 rows
-//                                                                       ▼
-//                                         NMS + threshold, one call per strip: uint8 labels
-//                                                                       │ 8 rows
-//                                                                       ▼
-//                                                         written directly for complete blocks
+//   Working backwards: NMS compares each pixel with its neighbours, so 8 label rows need 10
+//   gradient rows; Sobel is 3x3, so 10 gradient rows need 12 blurred rows. The next pass moves
+//   down 8 rows; the bottom 4 blurred rows are already there, so only 8 new ones are blurred.
+//   Columns the same way: 320 labels (5 x 64 NMS steps) -> 322 gradient columns, rounded up to
+//   352 (11 x 32 Sobel steps) -> 354 blurred columns -> 358 image columns for the Gaussian.
 //
-//    Sobel needs one blurred row above and below its 10 rows, NMS one magnitude row above and
-//    below its 8: that is 12 -> 10 -> 8. Consecutive passes share 4 blurred rows, so each pass
-//    after the first makes only 8 new ones. The blurred rows of a whole tile (64 + 4 = 68) sit in
-//    one buffer and Sobel starts 8 rows lower each pass, so no rows are copied between passes.
-//
-//    Columns, for strip = 320: NMS works on 320 (a multiple of 64), Sobel on 352 (322 rounded up
-//    to 32), its input has 354 (one extra column each side), and Gaussian filters 358 image columns including its halo,
-//    rounded to 368 where the remaining input row allows.
-//
-// 3. Hysteresis. After every tile has written labels, each worker tracks edges in its own
-//    horizontal slab, then workers iteratively finish the paths that cross slab seams.
+// Phase 2 - hysteresis (OpenMP dynamic schedule over horizontal slabs, 2 per worker):
+//   each worker tracks edges inside its slab, then seam rounds join paths that cross slab
+//   borders, until no slab changes.
 // =====================================================================================
+#include <cstdint>
 
-// row: tiles in row-major order (production). morton: tiles in Z order.
-// staged: blur the whole image first, then run Sobel + NMS per tile (the partly fused version).
-enum class FusionMode { row, morton, staged };
-
-// Distinct contiguous image buffers. Writes NMS labels and the final edge image.
-// Dimensions >= 5, strip a multiple of 64 in [64, 320], 0 <= low < high <= 32767.
+// image, labels and edges are separate w*h buffers (w, h >= 5). labels receives the NMS labels
+// (0/1/2), edges the final edge map (0/255). 0 <= low < high <= 32767. filter_ms / track_ms
+// return the time of phase 1 and phase 2.
 void canny_tiled(const uint8_t *image, uint8_t *labels, uint8_t *edges, int w, int h,
-                 GaussQ15 q, int low, int high, int strip, double &filter_ms, double &track_ms,
-                 FusionMode mode = FusionMode::row, bool mask_seeds = false);
-
-// Filters a slab padded with four real image rows at each internal MPI boundary.
-void canny_slab_labels(const uint8_t *input, uint8_t *labels, int w, int padded_height,
-                       int first_owned, int owned_rows, GaussQ15 q, int low, int high);
+                 int low, int high, double &filter_ms, double &track_ms);
